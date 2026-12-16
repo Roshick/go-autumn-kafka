@@ -43,9 +43,19 @@ func mergeConfigWithPreset(
 	} else {
 		clientConfig = sarama.NewConfig()
 	}
+	if topicConfig.Username == "" && topicConfig.Password == "" {
+		// No credentials configured: talk to the cluster without SASL
+		// (useful for local development and in-cluster setups).
+		clientConfig.Net.SASL.Enable = false
+		return clientConfig, nil
+	}
 	clientConfig.Net.SASL.User = topicConfig.Username
 	clientConfig.Net.SASL.Password = topicConfig.Password
 	clientConfig.Net.SASL.Enable = true
+	if topicConfig.AuthType == "" {
+		// Default to PLAIN if no mechanism is configured.
+		topicConfig.AuthType = sarama.SASLTypePlaintext
+	}
 	clientConfig.Net.SASL.Mechanism = topicConfig.AuthType
 	if topicConfig.AuthType == sarama.SASLTypeSCRAMSHA256 && clientConfig.Net.SASL.SCRAMClientGeneratorFunc == nil {
 		clientConfig.Net.SASL.SCRAMClientGeneratorFunc = NewSha256ScramClient
@@ -97,22 +107,32 @@ func parseTopicConfigs(jsonString string, getter func(string) string) (map[strin
 		return nil, err
 	}
 
+	topicConfigs, err := buildTopicConfigs(rawConfigs, getter)
+	if err != nil {
+		return nil, err
+	}
+	return topicConfigs, nil
+}
+
+// buildTopicConfigs resolves credentials for the raw topic configs.
+// Credentials are optional: if neither a password value nor a password
+// environment variable is set, the topic is configured without
+// authentication.
+func buildTopicConfigs(rawConfigs map[string]rawTopicConfig, getter func(string) string) (map[string]TopicConfig, error) {
 	topicConfigs := make(map[string]TopicConfig)
 	for key, rawConfig := range rawConfigs {
 		var password string
-		// We do not support accessing topics without a password
-		if rawConfig.PasswordEnvVar != nil {
+		switch {
+		case rawConfig.PasswordEnvVar != nil:
 			password = getter(*rawConfig.PasswordEnvVar)
 			if password == "" {
 				return nil, fmt.Errorf("kafka topic %s password environment variable %s is empty", rawConfig.Topic, *rawConfig.PasswordEnvVar)
 			}
-		} else if rawConfig.Password != nil {
-			password = getter(*rawConfig.PasswordEnvVar)
+		case rawConfig.Password != nil:
+			password = getter(*rawConfig.Password)
 			if password == "" {
 				return nil, fmt.Errorf("kafka topic %s password value is empty", rawConfig.Topic)
 			}
-		} else {
-			return nil, fmt.Errorf("kafka topic %s neither password environment variable or password value is set", rawConfig.Topic)
 		}
 
 		topicConfigs[key] = TopicConfig{
@@ -167,32 +187,5 @@ func ParseTopicConfigs(jsonString string) (map[string]TopicConfig, error) {
 		return nil, err
 	}
 
-	topicConfigs := make(map[string]TopicConfig)
-	for key, rawConfig := range rawConfigs {
-		var password string
-		// We do not support accessing topics without a password
-		if rawConfig.PasswordEnvVar != nil {
-			password = auconfigenv.Get(*rawConfig.PasswordEnvVar)
-			if password == "" {
-				return nil, fmt.Errorf("kafka topic %s password environment variable %s is empty", rawConfig.Topic, *rawConfig.PasswordEnvVar)
-			}
-		} else if rawConfig.Password != nil {
-			password = auconfigenv.Get(*rawConfig.PasswordEnvVar)
-			if password == "" {
-				return nil, fmt.Errorf("kafka topic %s password value is empty", rawConfig.Topic)
-			}
-		} else {
-			return nil, fmt.Errorf("kafka topic %s neither password environment variable or password value is set", rawConfig.Topic)
-		}
-
-		topicConfigs[key] = TopicConfig{
-			Topic:         rawConfig.Topic,
-			Brokers:       rawConfig.Brokers,
-			Username:      rawConfig.Username,
-			Password:      password,
-			ConsumerGroup: rawConfig.ConsumerGroup,
-			AuthType:      sarama.SASLMechanism(rawConfig.AuthType),
-		}
-	}
-	return topicConfigs, nil
+	return buildTopicConfigs(rawConfigs, auconfigenv.Get)
 }
