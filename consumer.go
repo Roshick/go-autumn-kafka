@@ -11,6 +11,11 @@ import (
 	aulogging "github.com/StephanHCB/go-autumn-logging"
 )
 
+// ReceiveCallback is invoked for every successfully unmarshalled event
+// consumed from the topic. Returning an error marks the message as
+// unprocessed (it will be redelivered); the error is logged.
+type ReceiveCallback[E any] func(ctx context.Context, key *string, event *E, timestamp time.Time) error
+
 type Consumer[E any] struct {
 	client       sarama.ConsumerGroup
 	topicConfig  TopicConfig
@@ -20,17 +25,18 @@ type Consumer[E any] struct {
 func CreateConsumer[E any](
 	ctx context.Context,
 	topicConfig TopicConfig,
-	receiveCallback func(context.Context, *string, *E, time.Time) error,
-	configPreset *sarama.Config,
+	receiveCallback ReceiveCallback[E],
+	opts ...Option,
 ) (*Consumer[E], error) {
 	if topicConfig.ConsumerGroup == nil || *topicConfig.ConsumerGroup == "" {
 		return nil, fmt.Errorf("failed to create consumer group client: consumer group is missing or empty")
 	}
 
-	clientConfig, err := mergeConfigWithPreset(topicConfig, configPreset)
+	clientConfig, err := mergeConfigWithPreset(topicConfig, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create consumer group client: %s", err.Error())
 	}
+	clientConfig = applyOptions(clientConfig, opts...)
 
 	client, err := sarama.NewConsumerGroup(topicConfig.Brokers, *topicConfig.ConsumerGroup, clientConfig)
 	if err != nil {
@@ -78,7 +84,7 @@ func (c *Consumer[E]) run(ctx context.Context) {
 }
 
 type groupHandler[E any] struct {
-	receiveCallback func(ctx context.Context, key *string, event *E, timestamp time.Time) error
+	receiveCallback ReceiveCallback[E]
 }
 
 // Setup is run at the beginning of a new session, before ConsumeClaim

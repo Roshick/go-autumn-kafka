@@ -15,14 +15,15 @@ type SyncProducer[V any] struct {
 }
 
 func CreateSyncProducer[V any](
-	_ context.Context,
+	ctx context.Context,
 	topicConfig TopicConfig,
-	configPreset *sarama.Config,
+	opts ...Option,
 ) (*SyncProducer[V], error) {
-	clientConfig, err := mergeConfigWithPreset(topicConfig, configPreset)
+	clientConfig, err := mergeConfigWithPreset(topicConfig, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create sync producer client: %s", err.Error())
 	}
+	clientConfig = applyOptions(clientConfig, opts...)
 	clientConfig.Producer.Return.Successes = true
 
 	client, err := sarama.NewSyncProducer(topicConfig.Brokers, clientConfig)
@@ -82,7 +83,7 @@ func buildProducerMessage[V any](topic string, key *string, value *V) (*sarama.P
 	return message, nil
 }
 
-func (p *SyncProducer[E]) Close(ctx context.Context) {
+func (p *SyncProducer[V]) Close(ctx context.Context) {
 	err := p.client.Close()
 	if err != nil {
 		aulogging.Logger.Ctx(ctx).Warn().WithErr(err).Print("failed to close kafka producer")

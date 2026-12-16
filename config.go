@@ -170,10 +170,10 @@ func mergeConfigWithPreset(
 	}
 	clientConfig.Net.SASL.Mechanism = authType
 	if authType == sarama.SASLTypeSCRAMSHA256 && clientConfig.Net.SASL.SCRAMClientGeneratorFunc == nil {
-		clientConfig.Net.SASL.SCRAMClientGeneratorFunc = NewSha256ScramClient
+		clientConfig.Net.SASL.SCRAMClientGeneratorFunc = newSha256ScramClient
 	}
 	if authType == sarama.SASLTypeSCRAMSHA512 && clientConfig.Net.SASL.SCRAMClientGeneratorFunc == nil {
-		clientConfig.Net.SASL.SCRAMClientGeneratorFunc = NewSha512ScramClient
+		clientConfig.Net.SASL.SCRAMClientGeneratorFunc = newSha512ScramClient
 	}
 	return clientConfig, nil
 }

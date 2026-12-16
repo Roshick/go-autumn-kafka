@@ -8,21 +8,23 @@ import (
 	"github.com/xdg-go/scram"
 )
 
-type XDGSCRAMClient struct {
+type xdgScramClient struct {
 	*scram.Client
 	*scram.ClientConversation
 	scram.HashGeneratorFcn
 }
 
-func NewSha256ScramClient() sarama.SCRAMClient {
-	return &XDGSCRAMClient{HashGeneratorFcn: sha256.New}
+// newSha256ScramClient returns a sarama.SCRAMClient backed by
+// xdg-go/scram.
+func newSha256ScramClient() sarama.SCRAMClient {
+	return &xdgScramClient{HashGeneratorFcn: sha256.New}
 }
 
-func NewSha512ScramClient() sarama.SCRAMClient {
-	return &XDGSCRAMClient{HashGeneratorFcn: sha512.New}
+func newSha512ScramClient() sarama.SCRAMClient {
+	return &xdgScramClient{HashGeneratorFcn: sha512.New}
 }
 
-func (x *XDGSCRAMClient) Begin(userName, password, authzID string) (err error) {
+func (x *xdgScramClient) Begin(userName, password, authzID string) (err error) {
 	x.Client, err = x.HashGeneratorFcn.NewClient(userName, password, authzID)
 	if err != nil {
 		return err
@@ -31,11 +33,11 @@ func (x *XDGSCRAMClient) Begin(userName, password, authzID string) (err error) {
 	return nil
 }
 
-func (x *XDGSCRAMClient) Step(challenge string) (response string, err error) {
+func (x *xdgScramClient) Step(challenge string) (response string, err error) {
 	response, err = x.ClientConversation.Step(challenge)
 	return
 }
 
-func (x *XDGSCRAMClient) Done() bool {
+func (x *xdgScramClient) Done() bool {
 	return x.ClientConversation.Done()
 }

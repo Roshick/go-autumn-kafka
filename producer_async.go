@@ -20,14 +20,15 @@ type AsyncProducer[V any] struct {
 }
 
 func CreateAsyncProducer[V any](
-	_ context.Context,
+	ctx context.Context,
 	topicConfig TopicConfig,
-	configPreset *sarama.Config,
+	opts ...Option,
 ) (*AsyncProducer[V], error) {
-	clientConfig, err := mergeConfigWithPreset(topicConfig, configPreset)
+	clientConfig, err := mergeConfigWithPreset(topicConfig, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create async producer client: %s", err.Error())
 	}
+	clientConfig = applyOptions(clientConfig, opts...)
 	clientConfig.Producer.Return.Errors = true
 	clientConfig.Producer.Return.Successes = true
 
