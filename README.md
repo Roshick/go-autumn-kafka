@@ -6,6 +6,9 @@ Inspired by the go-autumn framework, go-autumn-kafka offers a lightweight Kafka 
 
 - **Type Safe**: Ensures type safety for both producers and consumers.
 - **ConfigLoader Compatibility**: Provides config compatible with [go-autumn-configloader](https://github.com/Roshick/go-autumn-configloader).
+- **Context Aware**: Producer calls respect context cancellation and deadlines.
+- **Optional Authentication**: SASL is only enabled when credentials are configured, so local clusters without auth just work.
+- **Sync and Async Producers**: Choose between broker-acked writes and fire-and-forget with observable delivery channels.
 
 ## Table of Contents
 
@@ -13,8 +16,10 @@ Inspired by the go-autumn framework, go-autumn-kafka offers a lightweight Kafka 
 - [Installation](#installation)
 - [Usage](#usage)
   - [Producer](#producer)
+  - [Async Producer](#async-producer)
   - [Consumer](#consumer)
 - [Configuration](#configuration)
+- [Authentication](#authentication)
 - [Contributing](#contributing)
 - [License](#license)
 
@@ -63,6 +68,60 @@ func main() {
 	})
 	if err != nil {
 		panic("failed to produce message: " + err.Error())
+	}
+}
+```
+
+The sync producer blocks until the broker acknowledges the write (or the context is done). If you prefer higher throughput with fire-and-forget semantics, use the async producer:
+
+### Async Producer
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/Roshick/go-autumn-kafka/pkg/kafka"
+)
+
+type Message struct {
+	Example string
+}
+
+func main() {
+	config := kafka.TopicConfig{
+		Topic:   "some-topic",
+		Brokers: []string{"localhost:9092"},
+	}
+
+	producer, err := kafka.CreateAsyncProducer[Message](context.TODO(), config, nil)
+	if err != nil {
+		panic("failed to instantiate kafka async producer: " + err.Error())
+	}
+	defer producer.Close(context.TODO())
+
+	// Observe delivery outcomes; both channels must be consumed,
+	// otherwise the producer may block once their buffers fill up.
+	go func() {
+		for success := range producer.Successes() {
+			fmt.Printf("delivered to %s at offset %d\n", success.Topic, success.Offset)
+		}
+	}()
+	go func() {
+		for err := range producer.Errors() {
+			fmt.Printf("delivery failed: %v\n", err)
+		}
+	}()
+
+	// Returns as soon as the message is handed to the producer, not when
+	// the broker has acknowledged it.
+	err = producer.Produce(context.TODO(), nil, &Message{
+		Example: "Hello World",
+	})
+	if err != nil {
+		panic("failed to enqueue message: " + err.Error())
 	}
 }
 ```
@@ -177,6 +236,35 @@ func main() {
 		panic("failed to produce message: " + err.Error())
 	}
 }
+```
+
+## Authentication
+
+Authentication is optional. If no `username` and no password are configured, SASL is disabled entirely and the producer/consumer talks to the cluster in plaintext — which is the right setup for local development clusters (e.g. a plain Docker Compose Kafka).
+
+When credentials are configured, the following mechanisms are supported via `authType`:
+
+| `authType`         | Description                        |
+|--------------------|------------------------------------|
+| `PLAIN` (default)  | Plain username/password (e.g. TLS-enabled clusters without SCRAM) |
+| `SCRAM-SHA-256`    | SCRAM with SHA-256                 |
+| `SCRAM-SHA-512`    | SCRAM with SHA-512                 |
+
+The password can be provided directly or via an environment variable reference (`passwordEnvVar`), which is resolved at config load time:
+
+```yaml
+KAFKA_TOPICS_CONFIG: |
+  {
+    "some-topic-config": {
+      "topic": "some-topic",
+      "brokers": [
+        "kafka.example.com:9093"
+      ],
+      "username": "some-username",
+      "passwordEnvVar": "KAFKA_PASSWORD",
+      "authType": "SCRAM-SHA-512"
+    }
+  }
 ```
 
 ## Contributing
