@@ -129,16 +129,20 @@ func (h *groupHandler[E]) ConsumeClaim(
 					// only pass along garbage. Log and skip the message instead.
 					// The message is still marked as processed so a poison
 					// message does not block or loop on every rebalance.
+					// Do not log the raw key/value: they are attacker-
+					// controlled and may contain secrets, PII, or control
+					// characters (log injection). Topic, partition, offset
+					// and timestamp are enough to correlate.
 					aulogging.Logger.Ctx(session.Context()).Warn().WithErr(err).
-						Printf("skipping event that failed to unmarshal key = %v, value = %s, timestamp = %v, topic = %s",
-							key, message.Value, timestamp, message.Topic)
+						Printf("skipping event that failed to unmarshal timestamp = %v, topic = %s, partition = %d, offset = %d",
+							timestamp, message.Topic, claim.Partition(), message.Offset)
 					session.MarkMessage(message, "")
 					continue
 				}
 				if err := h.receiveCallback(session.Context(), key, event, timestamp); err != nil {
 					aulogging.Logger.Ctx(session.Context()).Warn().WithErr(err).
-						Printf("failed to perform callback on event key = %v, value = %s, timestamp = %v, topic = %s",
-							key, message.Value, timestamp, message.Topic)
+						Printf("failed to perform callback on event timestamp = %v, topic = %s, partition = %d, offset = %d",
+							timestamp, message.Topic, claim.Partition(), message.Offset)
 				} else {
 					session.MarkMessage(message, "")
 				}
