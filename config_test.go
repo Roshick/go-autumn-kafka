@@ -6,17 +6,10 @@ import (
 	"github.com/IBM/sarama"
 )
 
-// stubGetter simulates go-autumn-config-env by looking values up in a map.
-func stubGetter(values map[string]string) func(string) string {
-	return func(key string) string {
-		return values[key]
-	}
-}
-
 func TestParseTopicConfigs_NoCredentials(t *testing.T) {
 	configs, err := parseTopicConfigs(`{
 		"orders": {"topic": "orders", "brokers": ["localhost:9092"]}
-	}`, stubGetter(nil))
+	}`)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -33,9 +26,13 @@ func TestParseTopicConfigs_NoCredentials(t *testing.T) {
 	if len(config.Brokers) != 1 || config.Brokers[0] != "localhost:9092" {
 		t.Errorf("unexpected brokers %v", config.Brokers)
 	}
+	if config.AuthType != AuthTypePlain {
+		t.Errorf("expected auth type %q, got %q", AuthTypePlain, config.AuthType)
+	}
 }
 
 func TestParseTopicConfigs_PasswordFromEnvVar(t *testing.T) {
+	t.Setenv("KAFKA_ORDERS_PASSWORD", "secret")
 	configs, err := parseTopicConfigs(`{
 		"orders": {
 			"topic": "orders",
@@ -43,7 +40,7 @@ func TestParseTopicConfigs_PasswordFromEnvVar(t *testing.T) {
 			"username": "user",
 			"passwordEnvVar": "KAFKA_ORDERS_PASSWORD"
 		}
-	}`, stubGetter(map[string]string{"KAFKA_ORDERS_PASSWORD": "secret"}))
+	}`)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -57,16 +54,17 @@ func TestParseTopicConfigs_PasswordFromEnvVar(t *testing.T) {
 }
 
 // Regression test: the inline password branch used to dereference a nil
-// PasswordEnvVar and panic.
+// PasswordEnvVar and panic. The inline value is used as the literal
+// secret (v1 semantics; use passwordEnvVar for secrets).
 func TestParseTopicConfigs_InlinePassword_DoesNotPanic(t *testing.T) {
 	configs, err := parseTopicConfigs(`{
 		"orders": {
 			"topic": "orders",
 			"brokers": ["localhost:9092"],
 			"username": "user",
-			"password": "not-an-env-var"
+			"password": "inline-secret"
 		}
-	}`, stubGetter(map[string]string{"not-an-env-var": "inline-secret"}))
+	}`)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -76,15 +74,35 @@ func TestParseTopicConfigs_InlinePassword_DoesNotPanic(t *testing.T) {
 	}
 }
 
+// passwordEnvVar takes precedence over an inline password.
+func TestParseTopicConfigs_PasswordEnvVarTakesPrecedence(t *testing.T) {
+	t.Setenv("KAFKA_ORDERS_PASSWORD", "env-secret")
+	configs, err := parseTopicConfigs(`{
+		"orders": {
+			"topic": "orders",
+			"brokers": ["localhost:9092"],
+			"username": "user",
+			"password": "inline-secret",
+			"passwordEnvVar": "KAFKA_ORDERS_PASSWORD"
+		}
+	}`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if configs["orders"].Password != "env-secret" {
+		t.Errorf("expected password 'env-secret', got %q", configs["orders"].Password)
+	}
+}
+
 func TestParseTopicConfigs_EmptyPasswordEnvVarErrors(t *testing.T) {
 	_, err := parseTopicConfigs(`{
 		"orders": {
 			"topic": "orders",
 			"brokers": ["localhost:9092"],
 			"username": "user",
-			"passwordEnvVar": "MISSING_ENV_VAR"
+			"passwordEnvVar": "KAFKA_ORDERS_PASSWORD_DEFINITELY_MISSING"
 		}
-	}`, stubGetter(nil))
+	}`)
 	if err == nil {
 		t.Fatal("expected error for empty password env var, got nil")
 	}
@@ -96,16 +114,37 @@ func TestParseTopicConfigs_EmptyInlinePasswordErrors(t *testing.T) {
 			"topic": "orders",
 			"brokers": ["localhost:9092"],
 			"username": "user",
-			"password": "MISSING"
+			"password": ""
 		}
-	}`, stubGetter(nil))
+	}`)
 	if err == nil {
 		t.Fatal("expected error for empty inline password, got nil")
 	}
 }
 
+func TestParseTopicConfigs_InvalidAuthTypeErrors(t *testing.T) {
+	_, err := parseTopicConfigs(`{
+		"orders": {"topic": "orders", "brokers": ["localhost:9092"], "authType": "KERBEROS"}
+	}`)
+	if err == nil {
+		t.Fatal("expected error for unsupported authType, got nil")
+	}
+}
+
+func TestParseTopicConfigs_AuthTypeIsNormalized(t *testing.T) {
+	configs, err := parseTopicConfigs(`{
+		"orders": {"topic": "orders", "brokers": ["localhost:9092"], "authType": " scram-sha-256 "}
+	}`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if configs["orders"].AuthType != AuthTypeScramSha256 {
+		t.Errorf("expected %q, got %q", AuthTypeScramSha256, configs["orders"].AuthType)
+	}
+}
+
 func TestParseTopicConfigs_InvalidJSON(t *testing.T) {
-	if _, err := parseTopicConfigs(`{oops`, stubGetter(nil)); err == nil {
+	if _, err := parseTopicConfigs(`{oops`); err == nil {
 		t.Fatal("expected error for invalid json, got nil")
 	}
 }
@@ -150,7 +189,7 @@ func TestMergeConfigWithPreset_SCRAM_SetsClientGenerator(t *testing.T) {
 		Brokers:  []string{"localhost:9092"},
 		Username: "user",
 		Password: "secret",
-		AuthType: sarama.SASLTypeSCRAMSHA512,
+		AuthType: AuthTypeScramSha512,
 	}, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -163,22 +202,20 @@ func TestMergeConfigWithPreset_SCRAM_SetsClientGenerator(t *testing.T) {
 	}
 }
 
-func TestDefaultConfigImpl_ObtainValues_Roundtrip(t *testing.T) {
+func TestConfig_ObtainValuesFromEnv_Roundtrip(t *testing.T) {
 	group := "orders-group"
-	configsJSON := `{
+	t.Setenv(DefaultKeyKafkaTopicsConfig, `{
 		"orders": {
 			"topic": "orders",
 			"brokers": ["localhost:9092"],
-			"consumerGroup": "` + group + `"
+			"consumerGroup": "`+group+`"
 		}
-	}`
-	config := NewDefaultConfig()
-	if err := config.ObtainValues(stubGetter(map[string]string{
-		DefaultKeyKafkaTopicsConfig: configsJSON,
-	})); err != nil {
+	}`)
+	config := NewConfig()
+	if err := config.ObtainValuesFromEnv(); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	topicConfig, ok := config.TopicConfigs("orders")
+	topicConfig, ok := config.TopicConfig("orders")
 	if !ok {
 		t.Fatal("expected topic key 'orders'")
 	}
@@ -187,5 +224,15 @@ func TestDefaultConfigImpl_ObtainValues_Roundtrip(t *testing.T) {
 	}
 	if topicConfig.ConsumerGroup == nil || *topicConfig.ConsumerGroup != group {
 		t.Errorf("unexpected consumer group %v", topicConfig.ConsumerGroup)
+	}
+}
+
+func TestConfig_ObtainValuesFromEnv_MissingEnvDefaultsToEmpty(t *testing.T) {
+	config := NewConfig()
+	if err := config.ObtainValuesFromEnv(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(config.Topics) != 0 {
+		t.Errorf("expected no topics, got %v", config.Topics)
 	}
 }
