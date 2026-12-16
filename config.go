@@ -144,16 +144,10 @@ func normalizeAuthType(authType string) (string, error) {
 	}
 }
 
-func mergeConfigWithPreset(
+func buildClientConfig(
 	topicConfig TopicConfig,
-	configPreset *sarama.Config,
 ) (*sarama.Config, error) {
-	var clientConfig *sarama.Config
-	if configPreset != nil {
-		clientConfig = configPreset
-	} else {
-		clientConfig = sarama.NewConfig()
-	}
+	clientConfig := sarama.NewConfig()
 	if topicConfig.Username == "" && topicConfig.Password == "" {
 		// No credentials configured: talk to the cluster without SASL
 		// (useful for local development and in-cluster setups).

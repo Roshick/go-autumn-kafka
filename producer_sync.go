@@ -19,7 +19,7 @@ func CreateSyncProducer[V any](
 	topicConfig TopicConfig,
 	opts ...Option,
 ) (*SyncProducer[V], error) {
-	clientConfig, err := mergeConfigWithPreset(topicConfig, nil)
+	clientConfig, err := buildClientConfig(topicConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create sync producer client: %s", err.Error())
 	}

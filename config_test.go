@@ -149,11 +149,11 @@ func TestParseTopicConfigs_InvalidJSON(t *testing.T) {
 	}
 }
 
-func TestMergeConfigWithPreset_NoCredentials_DisablesSASL(t *testing.T) {
-	clientConfig, err := mergeConfigWithPreset(TopicConfig{
+func TestBuildClientConfig_NoCredentials_DisablesSASL(t *testing.T) {
+	clientConfig, err := buildClientConfig(TopicConfig{
 		Topic:   "orders",
 		Brokers: []string{"localhost:9092"},
-	}, nil)
+	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -162,13 +162,13 @@ func TestMergeConfigWithPreset_NoCredentials_DisablesSASL(t *testing.T) {
 	}
 }
 
-func TestMergeConfigWithPreset_DefaultsToPlain(t *testing.T) {
-	clientConfig, err := mergeConfigWithPreset(TopicConfig{
+func TestBuildClientConfig_DefaultsToPlain(t *testing.T) {
+	clientConfig, err := buildClientConfig(TopicConfig{
 		Topic:    "orders",
 		Brokers:  []string{"localhost:9092"},
 		Username: "user",
 		Password: "secret",
-	}, nil)
+	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -183,14 +183,14 @@ func TestMergeConfigWithPreset_DefaultsToPlain(t *testing.T) {
 	}
 }
 
-func TestMergeConfigWithPreset_SCRAM_SetsClientGenerator(t *testing.T) {
-	clientConfig, err := mergeConfigWithPreset(TopicConfig{
+func TestBuildClientConfig_SCRAM_SetsClientGenerator(t *testing.T) {
+	clientConfig, err := buildClientConfig(TopicConfig{
 		Topic:    "orders",
 		Brokers:  []string{"localhost:9092"},
 		Username: "user",
 		Password: "secret",
 		AuthType: AuthTypeScramSha512,
-	}, nil)
+	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

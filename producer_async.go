@@ -3,20 +3,34 @@ package kafka
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/IBM/sarama"
 	aulogging "github.com/StephanHCB/go-autumn-logging"
 )
 
+// DeliveryResult describes a message that the async producer delivered.
+type DeliveryResult struct {
+	Topic     string
+	Partition int32
+	Offset    int64
+	Key       *string
+}
+
 // AsyncProducer is a type-safe Kafka producer that hands events off to
 // sarama's background producer instead of waiting for each broker ack.
-// Delivery results (successes and errors) can be observed via the
-// Successes() and Errors() channels. Callers who need per-message
-// confirmation must drain those channels; otherwise errors are logged
-// automatically by the async producer's built-in handler.
+// Delivery outcomes are reported through the OnDeliverySuccess and
+// OnDeliveryError options; without them they are logged automatically.
+// Callers who need per-message confirmation must register callbacks,
+// otherwise the producer would have nowhere to send them.
 type AsyncProducer[V any] struct {
 	client sarama.AsyncProducer
 	topic  string
+
+	deliverySuccess func(ctx context.Context, info DeliveryResult)
+	deliveryError   func(ctx context.Context, err error)
+
+	drainWG sync.WaitGroup
 }
 
 func CreateAsyncProducer[V any](
@@ -24,11 +38,18 @@ func CreateAsyncProducer[V any](
 	topicConfig TopicConfig,
 	opts ...Option,
 ) (*AsyncProducer[V], error) {
-	clientConfig, err := mergeConfigWithPreset(topicConfig, nil)
+	clientConfig, err := buildClientConfig(topicConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create async producer client: %s", err.Error())
 	}
-	clientConfig = applyOptions(clientConfig, opts...)
+	configurator := &clientConfigurator{config: clientConfig}
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+		opt.apply(configurator)
+	}
+	clientConfig = configurator.config
 	clientConfig.Producer.Return.Errors = true
 	clientConfig.Producer.Return.Successes = true
 
@@ -37,16 +58,22 @@ func CreateAsyncProducer[V any](
 		return nil, fmt.Errorf("failed to create async producer client: %s", err.Error())
 	}
 
-	return &AsyncProducer[V]{
-		client: client,
-		topic:  topicConfig.Topic,
-	}, err
+	producer := &AsyncProducer[V]{
+		client:          client,
+		topic:           topicConfig.Topic,
+		deliverySuccess: configurator.deliverySuccess,
+		deliveryError:   configurator.deliveryError,
+	}
+	producer.drainWG.Add(1)
+	go producer.drainResults(ctx)
+
+	return producer, nil
 }
 
 // Produce enqueues the marshalled event. It returns as soon as the message
 // has been handed to sarama's internal channel (or ctx is done), not when
-// the broker has acknowledged the write. Use Successes()/Errors() to observe
-// the actual delivery outcome.
+// the broker has acknowledged the write. Use the OnDeliverySuccess and
+// OnDeliveryError options to observe the actual delivery outcome.
 func (p *AsyncProducer[V]) Produce(
 	ctx context.Context,
 	key *string,
@@ -65,23 +92,60 @@ func (p *AsyncProducer[V]) Produce(
 	}
 }
 
-// Successes returns the channel of successfully delivered messages.
-// It must be consumed, otherwise the producer can block once the
-// successes channel fills up.
-func (p *AsyncProducer[V]) Successes() <-chan *sarama.ProducerMessage {
-	return p.client.Successes()
+// drainResults forwards sarama's delivery acknowledgements to the
+// registered callbacks (or the logger) until the producer is closed.
+// sarama closes both channels when Close() flushes and shuts down.
+func (p *AsyncProducer[V]) drainResults(ctx context.Context) {
+	defer p.drainWG.Done()
+
+	successes := p.client.Successes()
+	failures := p.client.Errors()
+	for successes != nil || failures != nil {
+		select {
+		case message, ok := <-successes:
+			if !ok {
+				successes = nil
+				continue
+			}
+			info := DeliveryResult{
+				Topic:     message.Topic,
+				Partition: message.Partition,
+				Offset:    message.Offset,
+			}
+			if message.Key != nil {
+				if encoded, encErr := message.Key.Encode(); encErr == nil {
+					key := string(encoded)
+					info.Key = &key
+				}
+			}
+			if p.deliverySuccess != nil {
+				p.deliverySuccess(ctx, info)
+			} else {
+				aulogging.Logger.Ctx(ctx).Debug().
+					Printf("kafka message delivered to topic = %s, partition = %d, offset = %d",
+						info.Topic, info.Partition, info.Offset)
+			}
+		case producerErr, ok := <-failures:
+			if !ok {
+				failures = nil
+				continue
+			}
+			if p.deliveryError != nil {
+				p.deliveryError(ctx, producerErr.Err)
+			} else {
+				aulogging.Logger.Ctx(ctx).Error().WithErr(producerErr.Err).
+					Print("failed to deliver kafka message")
+			}
+		}
+	}
 }
 
-// Errors returns the channel of messages that could not be delivered.
-// It must be consumed, otherwise the producer can block once the
-// errors channel fills up.
-func (p *AsyncProducer[V]) Errors() <-chan *sarama.ProducerError {
-	return p.client.Errors()
-}
-
+// Close flushes pending messages (best effort), stops the delivery
+// callback goroutine and closes the producer.
 func (p *AsyncProducer[V]) Close(ctx context.Context) {
 	err := p.client.Close()
 	if err != nil {
 		aulogging.Logger.Ctx(ctx).Warn().WithErr(err).Print("failed to close kafka producer")
 	}
+	p.drainWG.Wait()
 }

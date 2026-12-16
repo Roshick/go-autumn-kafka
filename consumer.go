@@ -32,7 +32,7 @@ func CreateConsumer[E any](
 		return nil, fmt.Errorf("failed to create consumer group client: consumer group is missing or empty")
 	}
 
-	clientConfig, err := mergeConfigWithPreset(topicConfig, nil)
+	clientConfig, err := buildClientConfig(topicConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create consumer group client: %s", err.Error())
 	}
