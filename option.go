@@ -44,13 +44,28 @@ func WithTuning(tune func(*sarama.Config)) Option {
 }
 
 // WithAzureEventHub applies the settings that Azure Event Hub expects:
-// TLS enabled, an aggressive keep-alive (180s) to keep the load balancer
-// from dropping idle connections, no compression and a 60s produce timeout
-// with a 1MB max message size.
-func WithAzureEventHub() Option {
+// TLS enabled with SASL/PLAIN authentication, an aggressive keep-alive
+// (180s) to keep the load balancer from dropping idle connections, no
+// compression and a 60s produce timeout with a 1MB max message size.
+//
+// connectionString is the "ConnectionString" value of the namespace or
+// hub from the Azure portal (or equivalent). It is used as the SASL
+// password together with the fixed "$ConnectionString" username that
+// Event Hubs requires.
+func WithAzureEventHub(connectionString string) Option {
 	return optionFunc(func(c *clientConfigurator) {
 		c.config.Net.TLS.Enable = true
 		c.config.Net.KeepAlive = 180000
+
+		c.config.Net.SASL.Enable = true
+		c.config.Net.SASL.Mechanism = sarama.SASLTypePlaintext
+		c.config.Net.SASL.User = "$ConnectionString"
+		c.config.Net.SASL.Password = connectionString
+		// Event Hubs implements the V0 SASL handshake only, and sarama
+		// requires the ApiVersions request to be disabled whenever the
+		// V0 handshake is used.
+		c.config.Net.SASL.Version = sarama.SASLHandshakeV0
+		c.config.ApiVersionsRequest = false
 
 		c.config.Producer.Compression = sarama.CompressionNone
 		c.config.Producer.Timeout = 60000

@@ -183,7 +183,7 @@ All three constructors accept functional options:
 
 | Option | Description |
 |--------|-------------|
-| `kafka.WithAzureEventHub()` | TLS on, aggressive keep-alive, no compression, 60s produce timeout, 1MB max message size — the preset Azure Event Hub expects. |
+| `kafka.WithAzureEventHub(connectionString)` | TLS on, SASL/PLAIN auth with the connection string, aggressive keep-alive, no compression, 60s produce timeout, 1MB max message size — the preset Azure Event Hub expects. |
 | `kafka.WithCompression(kafka.CompressionGzip)` | Set the producer compression codec (`none`, `gzip`, `snappy`, `lz4`, `zstd`). |
 | `kafka.OnDeliverySuccess(func(ctx, kafka.DeliveryResult))` | Async producer only: invoked for every broker-acked message. |
 | `kafka.OnDeliveryError(func(ctx, error))` | Async producer only: invoked for every failed delivery. |
@@ -284,7 +284,7 @@ v1.0.0 is a breaking release. Changes from 0.x:
 
 - **Import path**: the package moved out of `pkg/`. Import `github.com/Roshick/go-autumn-kafka` instead of `github.com/Roshick/go-autumn-kafka/pkg/kafka`.
 - **Configuration**: the go-autumn-config based setup is gone. Use `kafka.NewConfig()` + `config.ObtainValuesFromEnv()` and `config.TopicConfig(key)` (the field is `Topics`, the accessor is `TopicConfig`).
-- **Client tuning**: constructors no longer take a `*sarama.Config` preset. Pass options instead: `kafka.WithAzureEventHub()` replaces `kafka.CreateAzureEventHubConfig()`, `kafka.WithCompression(...)` sets the codec, and `kafka.WithTuning(func(*sarama.Config))` is the raw escape hatch.
+- **Client tuning**: constructors no longer take a `*sarama.Config` preset. Pass options instead: `kafka.WithAzureEventHub(connectionString)` replaces `kafka.CreateAzureEventHubConfig()`, `kafka.WithCompression(...)` sets the codec, and `kafka.WithTuning(func(*sarama.Config))` is the raw escape hatch.
 - **Async deliveries**: `Successes()` and `Errors()` channels are gone. Register `kafka.OnDeliverySuccess` / `kafka.OnDeliveryError` callbacks instead; `Close()` now waits until every delivery outcome has been reported.
 - **Consumer callbacks**: the callback type is now the named `kafka.ReceiveCallback[E]`. Returning an error marks the message unprocessed (redelivery); messages that fail to unmarshal are skipped instead of delivered as zero-value events.
 

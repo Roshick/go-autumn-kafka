@@ -23,10 +23,30 @@ func TestWithTuning(t *testing.T) {
 }
 
 func TestWithAzureEventHub(t *testing.T) {
-	config := applyOptions(sarama.NewConfig(), WithAzureEventHub())
+	const connectionString = "Endpoint=sb://example.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessSecret=c3VwZXItc2VjcmV0"
+
+	config := applyOptions(sarama.NewConfig(), WithAzureEventHub(connectionString))
 
 	if !config.Net.TLS.Enable {
 		t.Error("expected TLS to be enabled")
+	}
+	if !config.Net.SASL.Enable {
+		t.Error("expected SASL to be enabled")
+	}
+	if config.Net.SASL.Mechanism != sarama.SASLTypePlaintext {
+		t.Errorf("expected SASL mechanism PLAIN, got %q", config.Net.SASL.Mechanism)
+	}
+	if config.Net.SASL.User != "$ConnectionString" {
+		t.Errorf("expected SASL user $ConnectionString, got %q", config.Net.SASL.User)
+	}
+	if config.Net.SASL.Password != connectionString {
+		t.Errorf("expected SASL password to be the connection string, got %q", config.Net.SASL.Password)
+	}
+	if config.Net.SASL.Version != sarama.SASLHandshakeV0 {
+		t.Errorf("expected SASL handshake V0, got %d", config.Net.SASL.Version)
+	}
+	if config.ApiVersionsRequest {
+		t.Error("expected ApiVersionsRequest to be disabled for the V0 SASL handshake")
 	}
 	if config.Net.KeepAlive != 180000 {
 		t.Errorf("expected KeepAlive = 180000, got %d", config.Net.KeepAlive)
