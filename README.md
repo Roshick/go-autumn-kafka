@@ -4,11 +4,12 @@ Inspired by the go-autumn framework, go-autumn-kafka offers a lightweight Kafka 
 
 ## Features
 
-- **Type Safe**: Ensures type safety for both producers and consumers.
-- **ConfigLoader Compatibility**: Provides config compatible with [go-autumn-configloader](https://github.com/Roshick/go-autumn-configloader).
+- **Type Safe**: Events are typed Go structs; marshalling/unmarshalling is handled for you.
+- **Sarama Free API**: The public surface is pure Go — sarama types never leak except through the explicit `WithTuning` escape hatch.
 - **Context Aware**: Producer calls respect context cancellation and deadlines.
 - **Optional Authentication**: SASL is only enabled when credentials are configured, so local clusters without auth just work.
-- **Sync and Async Producers**: Choose between broker-acked writes and fire-and-forget with observable delivery channels.
+- **Sync and Async Producers**: Choose between broker-acked writes and fire-and-forget with delivery callbacks.
+- **Env Based Configuration**: Topic configs are loaded from a single JSON-valued environment variable.
 
 ## Table of Contents
 
@@ -18,8 +19,10 @@ Inspired by the go-autumn framework, go-autumn-kafka offers a lightweight Kafka 
   - [Producer](#producer)
   - [Async Producer](#async-producer)
   - [Consumer](#consumer)
+  - [Options](#options)
 - [Configuration](#configuration)
 - [Authentication](#authentication)
+- [Migrating from 0.x](#migrating-from-0x)
 - [Contributing](#contributing)
 - [License](#license)
 
@@ -43,7 +46,7 @@ package main
 import (
 	"context"
 
-	"github.com/Roshick/go-autumn-kafka/pkg/kafka"
+	"github.com/Roshick/go-autumn-kafka"
 )
 
 type Message struct {
@@ -51,17 +54,18 @@ type Message struct {
 }
 
 func main() {
-	config := kafka.TopicConfig{
+	topicConfig := kafka.TopicConfig{
 		Topic:    "some-topic",
 		Username: "some-username",
 		Password: "some-password",
 		Brokers:  []string{"localhost:9092"},
 	}
 
-	producer, err := kafka.CreateSyncProducer[Message](context.TODO(), config, nil)
+	producer, err := kafka.CreateSyncProducer[Message](context.TODO(), topicConfig)
 	if err != nil {
 		panic("failed to instantiate kafka producer: " + err.Error())
 	}
+	defer producer.Close(context.TODO())
 
 	err = producer.Produce(context.TODO(), nil, &Message{
 		Example: "Hello World",
@@ -76,6 +80,8 @@ The sync producer blocks until the broker acknowledges the write (or the context
 
 ### Async Producer
 
+The async producer hands messages to an internal queue and returns immediately. Delivery outcomes are reported through callbacks:
+
 ```go
 package main
 
@@ -83,7 +89,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/Roshick/go-autumn-kafka/pkg/kafka"
+	"github.com/Roshick/go-autumn-kafka"
 )
 
 type Message struct {
@@ -91,32 +97,28 @@ type Message struct {
 }
 
 func main() {
-	config := kafka.TopicConfig{
+	topicConfig := kafka.TopicConfig{
 		Topic:   "some-topic",
 		Brokers: []string{"localhost:9092"},
 	}
 
-	producer, err := kafka.CreateAsyncProducer[Message](context.TODO(), config, nil)
+	producer, err := kafka.CreateAsyncProducer[Message](context.TODO(), topicConfig,
+		kafka.OnDeliverySuccess(func(ctx context.Context, info kafka.DeliveryResult) {
+			fmt.Printf("delivered to %s at offset %d\n", info.Topic, info.Offset)
+		}),
+		kafka.OnDeliveryError(func(ctx context.Context, err error) {
+			fmt.Printf("delivery failed: %v\n", err)
+		}),
+	)
 	if err != nil {
 		panic("failed to instantiate kafka async producer: " + err.Error())
 	}
+	// Close() flushes pending messages and waits for every delivery
+	// outcome to be reported before returning.
 	defer producer.Close(context.TODO())
 
-	// Observe delivery outcomes; both channels must be consumed,
-	// otherwise the producer may block once their buffers fill up.
-	go func() {
-		for success := range producer.Successes() {
-			fmt.Printf("delivered to %s at offset %d\n", success.Topic, success.Offset)
-		}
-	}()
-	go func() {
-		for err := range producer.Errors() {
-			fmt.Printf("delivery failed: %v\n", err)
-		}
-	}()
-
-	// Returns as soon as the message is handed to the producer, not when
-	// the broker has acknowledged it.
+	// Returns as soon as the message is enqueued, not when the broker
+	// has acknowledged it.
 	err = producer.Produce(context.TODO(), nil, &Message{
 		Example: "Hello World",
 	})
@@ -126,9 +128,11 @@ func main() {
 }
 ```
 
+Without callbacks, successful deliveries are logged at debug level and failures at error level.
+
 ### Consumer
 
-Here’s an example of a type-safe Kafka consumer:
+Here's an example of a type-safe Kafka consumer:
 
 ```go
 package main
@@ -138,48 +142,58 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/Roshick/go-autumn-kafka/pkg/kafka"
+	"github.com/Roshick/go-autumn-kafka"
 )
 
 type Message struct {
-  Example string
+	Example string
 }
 
 func main() {
-  config := kafka.TopicConfig{
-    Topic:         "some-topic",
-    Username:      "some-username",
-    Password:      "some-password",
-    ConsumerGroup: ptr("some-consumer-group"),
-    Brokers:       []string{"localhost:9092"},
-  }
+	consumerGroup := "some-consumer-group"
+	topicConfig := kafka.TopicConfig{
+		Topic:         "some-topic",
+		Username:      "some-username",
+		Password:      "some-password",
+		ConsumerGroup: &consumerGroup,
+		Brokers:       []string{"localhost:9092"},
+	}
 
-  callback := func(ctx context.Context, key *string, msg *Message, timestamp time.Time) error {
-    if msg != nil {
-      fmt.Printf("Message %v received at timestamp %v\n", *msg, timestamp)
-    }
-    return nil
-  }
+	callback := func(ctx context.Context, key *string, event *Message, timestamp time.Time) error {
+		fmt.Printf("Message %v received at timestamp %v\n", *event, timestamp)
+		return nil
+	}
 
-  // Create consumer and start receive loop asynchronously
-  consumer, err := kafka.CreateConsumer[Message](context.TODO(), config, callback, nil)
-  if err != nil {
-    panic("failed to instantiate kafka consumer: " + err.Error())
-  }
-  defer consumer.Close(context.TODO())
+	consumer, err := kafka.CreateConsumer[Message](context.TODO(), topicConfig, callback)
+	if err != nil {
+		panic("failed to instantiate kafka consumer: " + err.Error())
+	}
+	defer consumer.Close(context.TODO())
 
-  // Keep process alive
-  time.Sleep(60 * time.Second)
-}
-
-func ptr[E any](e E) *E {
-  return &e
+	// Keep process alive
+	time.Sleep(60 * time.Second)
 }
 ```
 
+The callback runs on an internal goroutine. Returning an error marks the message as unprocessed — it will be redelivered and the error is logged. Messages that fail to unmarshal into the event type are skipped (marked as processed) so a single poison message cannot block the partition forever.
+
+### Options
+
+All three constructors accept functional options:
+
+| Option | Description |
+|--------|-------------|
+| `kafka.WithAzureEventHub()` | TLS on, aggressive keep-alive, no compression, 60s produce timeout, 1MB max message size — the preset Azure Event Hub expects. |
+| `kafka.WithCompression(kafka.CompressionGzip)` | Set the producer compression codec (`none`, `gzip`, `snappy`, `lz4`, `zstd`). |
+| `kafka.OnDeliverySuccess(func(ctx, kafka.DeliveryResult))` | Async producer only: invoked for every broker-acked message. |
+| `kafka.OnDeliveryError(func(ctx, error))` | Async producer only: invoked for every failed delivery. |
+| `kafka.WithTuning(func(*sarama.Config))` | Escape hatch for raw sarama configuration. Use only if you accept sarama as a direct dependency of your module. |
+
+Options are applied on top of the settings derived from the topic config (SASL and friends), so an option may override them.
+
 ## Configuration
 
-Use the [go-autumn-configloader](https://github.com/Roshick/go-autumn-configloader) to manage and load your Kafka configuration settings. Here's an example configuration file (`config.yaml`):
+Topic configs are read from the `KAFKA_TOPICS_CONFIG` environment variable as a JSON object mapping arbitrary config keys to topic definitions:
 
 ```yaml
 KAFKA_TOPICS_CONFIG: |
@@ -190,21 +204,20 @@ KAFKA_TOPICS_CONFIG: |
         "localhost:9092"
       ],
       "username": "some-username",
-      "password": "some-password"
+      "passwordEnvVar": "KAFKA_PASSWORD"
     }
   }
 ```
 
-To load and access this configuration, use the `configloader` in your application:
+In your application, create a `kafka.Config`, parse it from the environment and look up topic configs by key:
 
 ```go
 package main
 
 import (
 	"context"
-	
-	"github.com/Roshick/go-autumn-configloader/pkg/configloader"
-	"github.com/Roshick/go-autumn-kafka/pkg/kafka"
+
+	"github.com/Roshick/go-autumn-kafka"
 )
 
 type Message struct {
@@ -212,19 +225,17 @@ type Message struct {
 }
 
 func main() {
-	config := kafka.NewDefaultConfig()
-	yamlProvider := configloader.CreateYAMLConfigFileProvider("config.yaml")
-
-	configLoader := configloader.New()
-	if err := configLoader.LoadConfig(config, yamlProvider); err != nil {
-		panic("failed to load config values: " + err.Error())
+	config := kafka.NewConfig()
+	if err := config.ObtainValuesFromEnv(); err != nil {
+		panic("failed to load kafka config: " + err.Error())
 	}
 
-	topicConfig, ok := config.TopicConfigs("some-topic-config")
+	topicConfig, ok := config.TopicConfig("some-topic-config")
 	if !ok {
 		panic("failed to find topic config for some-topic-config")
 	}
-	producer, err := kafka.CreateSyncProducer[Message](context.TODO(), topicConfig, nil)
+
+	producer, err := kafka.CreateSyncProducer[Message](context.TODO(), topicConfig)
 	if err != nil {
 		panic("failed to instantiate kafka producer: " + err.Error())
 	}
@@ -250,7 +261,7 @@ When credentials are configured, the following mechanisms are supported via `aut
 | `SCRAM-SHA-256`    | SCRAM with SHA-256                 |
 | `SCRAM-SHA-512`    | SCRAM with SHA-512                 |
 
-The password can be provided directly or via an environment variable reference (`passwordEnvVar`), which is resolved at config load time:
+The password can be provided directly (`password`) or via an environment variable reference (`passwordEnvVar`), which is resolved at config load time. `passwordEnvVar` wins if both are set:
 
 ```yaml
 KAFKA_TOPICS_CONFIG: |
@@ -266,6 +277,16 @@ KAFKA_TOPICS_CONFIG: |
     }
   }
 ```
+
+## Migrating from 0.x
+
+v1.0.0 is a breaking release. Changes from 0.x:
+
+- **Import path**: the package moved out of `pkg/`. Import `github.com/Roshick/go-autumn-kafka` instead of `github.com/Roshick/go-autumn-kafka/pkg/kafka`.
+- **Configuration**: the go-autumn-config based setup is gone. Use `kafka.NewConfig()` + `config.ObtainValuesFromEnv()` and `config.TopicConfig(key)` (the field is `Topics`, the accessor is `TopicConfig`).
+- **Client tuning**: constructors no longer take a `*sarama.Config` preset. Pass options instead: `kafka.WithAzureEventHub()` replaces `kafka.CreateAzureEventHubConfig()`, `kafka.WithCompression(...)` sets the codec, and `kafka.WithTuning(func(*sarama.Config))` is the raw escape hatch.
+- **Async deliveries**: `Successes()` and `Errors()` channels are gone. Register `kafka.OnDeliverySuccess` / `kafka.OnDeliveryError` callbacks instead; `Close()` now waits until every delivery outcome has been reported.
+- **Consumer callbacks**: the callback type is now the named `kafka.ReceiveCallback[E]`. Returning an error marks the message unprocessed (redelivery); messages that fail to unmarshal are skipped instead of delivered as zero-value events.
 
 ## Contributing
 
