@@ -7,6 +7,27 @@ permissions:
   contents: read
 
 jobs:
+  gofmt:
+    name: 🧹 gofmt
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Check gofmt formatting
+        run: |
+          output="$(gofmt -l .)"
+          if [ -n "$output" ]; then
+            echo "The following files are not formatted with gofmt:"
+            echo "$output"
+            echo
+            gofmt -d .
+            exit 1
+          fi
+
   test:
     name: 🧪 Test
     runs-on: ubuntu-latest

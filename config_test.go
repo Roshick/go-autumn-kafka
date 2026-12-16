@@ -1,0 +1,322 @@
+package kafka
+
+import (
+	"testing"
+
+	"github.com/IBM/sarama"
+)
+
+func TestParseTopicConfigs_NoCredentials(t *testing.T) {
+	configs, err := parseTopicConfigs(`{
+		"orders": {"topic": "orders", "brokers": ["localhost:9092"]}
+	}`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	config, ok := configs["orders"]
+	if !ok {
+		t.Fatal("expected topic key 'orders'")
+	}
+	if config.Username != "" || config.Password != "" {
+		t.Errorf("expected no credentials, got %q/%q", config.Username, config.Password)
+	}
+	if config.Topic != "orders" {
+		t.Errorf("unexpected topic %q", config.Topic)
+	}
+	if len(config.Brokers) != 1 || config.Brokers[0] != "localhost:9092" {
+		t.Errorf("unexpected brokers %v", config.Brokers)
+	}
+	if config.AuthType != AuthTypePlain {
+		t.Errorf("expected auth type %q, got %q", AuthTypePlain, config.AuthType)
+	}
+}
+
+func TestParseTopicConfigs_PasswordFromEnvVar(t *testing.T) {
+	t.Setenv("KAFKA_ORDERS_PASSWORD", "secret")
+	configs, err := parseTopicConfigs(`{
+		"orders": {
+			"topic": "orders",
+			"brokers": ["localhost:9092"],
+			"username": "user",
+			"passwordEnvVar": "KAFKA_ORDERS_PASSWORD"
+		}
+	}`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	config := configs["orders"]
+	if config.Password != "secret" {
+		t.Errorf("expected password 'secret', got %q", config.Password)
+	}
+	if config.Username != "user" {
+		t.Errorf("expected username 'user', got %q", config.Username)
+	}
+}
+
+// Regression test: the inline password branch used to dereference a nil
+// PasswordEnvVar and panic. The inline value is used as the literal
+// secret (v1 semantics; use passwordEnvVar for secrets).
+func TestParseTopicConfigs_InlinePassword_DoesNotPanic(t *testing.T) {
+	configs, err := parseTopicConfigs(`{
+		"orders": {
+			"topic": "orders",
+			"brokers": ["localhost:9092"],
+			"username": "user",
+			"password": "inline-secret"
+		}
+	}`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	config := configs["orders"]
+	if config.Password != "inline-secret" {
+		t.Errorf("expected password 'inline-secret', got %q", config.Password)
+	}
+}
+
+// passwordEnvVar takes precedence over an inline password.
+func TestParseTopicConfigs_PasswordEnvVarTakesPrecedence(t *testing.T) {
+	t.Setenv("KAFKA_ORDERS_PASSWORD", "env-secret")
+	configs, err := parseTopicConfigs(`{
+		"orders": {
+			"topic": "orders",
+			"brokers": ["localhost:9092"],
+			"username": "user",
+			"password": "inline-secret",
+			"passwordEnvVar": "KAFKA_ORDERS_PASSWORD"
+		}
+	}`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if configs["orders"].Password != "env-secret" {
+		t.Errorf("expected password 'env-secret', got %q", configs["orders"].Password)
+	}
+}
+
+func TestParseTopicConfigs_EmptyPasswordEnvVarErrors(t *testing.T) {
+	_, err := parseTopicConfigs(`{
+		"orders": {
+			"topic": "orders",
+			"brokers": ["localhost:9092"],
+			"username": "user",
+			"passwordEnvVar": "KAFKA_ORDERS_PASSWORD_DEFINITELY_MISSING"
+		}
+	}`)
+	if err == nil {
+		t.Fatal("expected error for empty password env var, got nil")
+	}
+}
+
+func TestParseTopicConfigs_EmptyInlinePasswordErrors(t *testing.T) {
+	_, err := parseTopicConfigs(`{
+		"orders": {
+			"topic": "orders",
+			"brokers": ["localhost:9092"],
+			"username": "user",
+			"password": ""
+		}
+	}`)
+	if err == nil {
+		t.Fatal("expected error for empty inline password, got nil")
+	}
+}
+
+func TestParseTopicConfigs_InvalidAuthTypeErrors(t *testing.T) {
+	_, err := parseTopicConfigs(`{
+		"orders": {"topic": "orders", "brokers": ["localhost:9092"], "authType": "KERBEROS"}
+	}`)
+	if err == nil {
+		t.Fatal("expected error for unsupported authType, got nil")
+	}
+}
+
+func TestParseTopicConfigs_AuthTypeIsNormalized(t *testing.T) {
+	configs, err := parseTopicConfigs(`{
+		"orders": {"topic": "orders", "brokers": ["localhost:9092"], "authType": " scram-sha-256 "}
+	}`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if configs["orders"].AuthType != AuthTypeScramSha256 {
+		t.Errorf("expected %q, got %q", AuthTypeScramSha256, configs["orders"].AuthType)
+	}
+}
+
+func TestParseTopicConfigs_InvalidJSON(t *testing.T) {
+	if _, err := parseTopicConfigs(`{oops`); err == nil {
+		t.Fatal("expected error for invalid json, got nil")
+	}
+}
+
+func TestBuildClientConfig_NoCredentials_DisablesSASL(t *testing.T) {
+	clientConfig, err := buildClientConfig(TopicConfig{
+		Topic:   "orders",
+		Brokers: []string{"localhost:9092"},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if clientConfig.Net.SASL.Enable {
+		t.Error("expected SASL to be disabled without credentials")
+	}
+}
+
+func TestBuildClientConfig_DefaultsToPlain(t *testing.T) {
+	clientConfig, err := buildClientConfig(TopicConfig{
+		Topic:    "orders",
+		Brokers:  []string{"localhost:9092"},
+		Username: "user",
+		Password: "secret",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !clientConfig.Net.SASL.Enable {
+		t.Error("expected SASL to be enabled")
+	}
+	if clientConfig.Net.SASL.Mechanism != sarama.SASLTypePlaintext {
+		t.Errorf("expected PLAIN mechanism, got %q", clientConfig.Net.SASL.Mechanism)
+	}
+	if clientConfig.Net.SASL.User != "user" || clientConfig.Net.SASL.Password != "secret" {
+		t.Error("expected SASL credentials to be set")
+	}
+}
+
+func TestBuildClientConfig_SCRAM_SetsClientGenerator(t *testing.T) {
+	clientConfig, err := buildClientConfig(TopicConfig{
+		Topic:    "orders",
+		Brokers:  []string{"localhost:9092"},
+		Username: "user",
+		Password: "secret",
+		AuthType: AuthTypeScramSha512,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if clientConfig.Net.SASL.Mechanism != sarama.SASLTypeSCRAMSHA512 {
+		t.Errorf("expected SCRAM-SHA-512 mechanism, got %q", clientConfig.Net.SASL.Mechanism)
+	}
+	if clientConfig.Net.SASL.SCRAMClientGeneratorFunc == nil {
+		t.Error("expected SCRAM client generator to be set")
+	}
+}
+
+func TestBuildClientConfig_AzureEventHub_AutoDetected(t *testing.T) {
+	const connectionString = "Endpoint=sb://example.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessSecret=c3VwZXItc2VjcmV0"
+	clientConfig, err := buildClientConfig(TopicConfig{
+		Topic:    "orders",
+		Brokers:  []string{"my-namespace.servicebus.windows.net:9093"},
+		Password: connectionString,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !clientConfig.Net.TLS.Enable {
+		t.Error("expected TLS to be enabled")
+	}
+	if !clientConfig.Net.SASL.Enable {
+		t.Fatal("expected SASL to be enabled")
+	}
+	if clientConfig.Net.SASL.Mechanism != sarama.SASLTypePlaintext {
+		t.Errorf("unexpected SASL mechanism %s", clientConfig.Net.SASL.Mechanism)
+	}
+	if clientConfig.Net.SASL.User != "$ConnectionString" {
+		t.Errorf("unexpected SASL user %q", clientConfig.Net.SASL.User)
+	}
+	if clientConfig.Net.SASL.Password != connectionString {
+		t.Errorf("expected connection string as SASL password")
+	}
+	if clientConfig.Net.SASL.Version != sarama.SASLHandshakeV0 {
+		t.Errorf("expected SASL handshake V0")
+	}
+	if clientConfig.ApiVersionsRequest {
+		t.Error("expected ApiVersionsRequest to be disabled")
+	}
+	if clientConfig.Net.KeepAlive != 180000 {
+		t.Errorf("unexpected keep alive %v", clientConfig.Net.KeepAlive)
+	}
+	if clientConfig.Producer.Compression != sarama.CompressionNone {
+		t.Error("expected compression to be disabled")
+	}
+	if clientConfig.Producer.Timeout != 60000 {
+		t.Errorf("unexpected producer timeout %v", clientConfig.Producer.Timeout)
+	}
+	if clientConfig.Producer.MaxMessageBytes != 1000000 {
+		t.Errorf("unexpected max message bytes %v", clientConfig.Producer.MaxMessageBytes)
+	}
+}
+
+func TestBuildClientConfig_AzureEventHub_WrongUsernameErrors(t *testing.T) {
+	_, err := buildClientConfig(TopicConfig{
+		Topic:    "orders",
+		Brokers:  []string{"my-namespace.servicebus.windows.net:9093"},
+		Username: "someuser",
+		Password: "connection-string",
+	})
+	if err == nil {
+		t.Fatal("expected an error for a username other than $ConnectionString")
+	}
+}
+
+func TestBuildClientConfig_AzureEventHub_MissingPasswordErrors(t *testing.T) {
+	_, err := buildClientConfig(TopicConfig{
+		Topic:    "orders",
+		Brokers:  []string{"my-namespace.servicebus.windows.net:9093"},
+		Username: "$ConnectionString",
+	})
+	if err == nil {
+		t.Fatal("expected an error when no connection string is configured")
+	}
+}
+
+func TestBuildClientConfig_AzureEventHub_NotDetectedForOtherBrokers(t *testing.T) {
+	clientConfig, err := buildClientConfig(TopicConfig{
+		Topic:   "orders",
+		Brokers: []string{"localhost:9092"},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if clientConfig.Net.TLS.Enable {
+		t.Error("expected TLS to stay disabled for non-Event-Hub brokers")
+	}
+	if clientConfig.Net.SASL.Enable {
+		t.Error("expected SASL to stay disabled for non-Event-Hub brokers")
+	}
+}
+
+func TestConfig_ObtainValuesFromEnv_Roundtrip(t *testing.T) {
+	group := "orders-group"
+	t.Setenv(DefaultKeyKafkaTopicsConfig, `{
+		"orders": {
+			"topic": "orders",
+			"brokers": ["localhost:9092"],
+			"consumerGroup": "`+group+`"
+		}
+	}`)
+	config := NewConfig()
+	if err := config.ObtainValuesFromEnv(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	topicConfig, ok := config.TopicConfig("orders")
+	if !ok {
+		t.Fatal("expected topic key 'orders'")
+	}
+	if topicConfig.Topic != "orders" {
+		t.Errorf("unexpected topic %q", topicConfig.Topic)
+	}
+	if topicConfig.ConsumerGroup == nil || *topicConfig.ConsumerGroup != group {
+		t.Errorf("unexpected consumer group %v", topicConfig.ConsumerGroup)
+	}
+}
+
+func TestConfig_ObtainValuesFromEnv_MissingEnvDefaultsToEmpty(t *testing.T) {
+	config := NewConfig()
+	if err := config.ObtainValuesFromEnv(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(config.Topics) != 0 {
+		t.Errorf("expected no topics, got %v", config.Topics)
+	}
+}
