@@ -202,6 +202,90 @@ func TestBuildClientConfig_SCRAM_SetsClientGenerator(t *testing.T) {
 	}
 }
 
+func TestBuildClientConfig_AzureEventHub_AutoDetected(t *testing.T) {
+	const connectionString = "Endpoint=sb://example.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessSecret=c3VwZXItc2VjcmV0"
+	clientConfig, err := buildClientConfig(TopicConfig{
+		Topic:    "orders",
+		Brokers:  []string{"my-namespace.servicebus.windows.net:9093"},
+		Password: connectionString,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !clientConfig.Net.TLS.Enable {
+		t.Error("expected TLS to be enabled")
+	}
+	if !clientConfig.Net.SASL.Enable {
+		t.Fatal("expected SASL to be enabled")
+	}
+	if clientConfig.Net.SASL.Mechanism != sarama.SASLTypePlaintext {
+		t.Errorf("unexpected SASL mechanism %s", clientConfig.Net.SASL.Mechanism)
+	}
+	if clientConfig.Net.SASL.User != "$ConnectionString" {
+		t.Errorf("unexpected SASL user %q", clientConfig.Net.SASL.User)
+	}
+	if clientConfig.Net.SASL.Password != connectionString {
+		t.Errorf("expected connection string as SASL password")
+	}
+	if clientConfig.Net.SASL.Version != sarama.SASLHandshakeV0 {
+		t.Errorf("expected SASL handshake V0")
+	}
+	if clientConfig.ApiVersionsRequest {
+		t.Error("expected ApiVersionsRequest to be disabled")
+	}
+	if clientConfig.Net.KeepAlive != 180000 {
+		t.Errorf("unexpected keep alive %v", clientConfig.Net.KeepAlive)
+	}
+	if clientConfig.Producer.Compression != sarama.CompressionNone {
+		t.Error("expected compression to be disabled")
+	}
+	if clientConfig.Producer.Timeout != 60000 {
+		t.Errorf("unexpected producer timeout %v", clientConfig.Producer.Timeout)
+	}
+	if clientConfig.Producer.MaxMessageBytes != 1000000 {
+		t.Errorf("unexpected max message bytes %v", clientConfig.Producer.MaxMessageBytes)
+	}
+}
+
+func TestBuildClientConfig_AzureEventHub_WrongUsernameErrors(t *testing.T) {
+	_, err := buildClientConfig(TopicConfig{
+		Topic:    "orders",
+		Brokers:  []string{"my-namespace.servicebus.windows.net:9093"},
+		Username: "someuser",
+		Password: "connection-string",
+	})
+	if err == nil {
+		t.Fatal("expected an error for a username other than $ConnectionString")
+	}
+}
+
+func TestBuildClientConfig_AzureEventHub_MissingPasswordErrors(t *testing.T) {
+	_, err := buildClientConfig(TopicConfig{
+		Topic:    "orders",
+		Brokers:  []string{"my-namespace.servicebus.windows.net:9093"},
+		Username: "$ConnectionString",
+	})
+	if err == nil {
+		t.Fatal("expected an error when no connection string is configured")
+	}
+}
+
+func TestBuildClientConfig_AzureEventHub_NotDetectedForOtherBrokers(t *testing.T) {
+	clientConfig, err := buildClientConfig(TopicConfig{
+		Topic:   "orders",
+		Brokers: []string{"localhost:9092"},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if clientConfig.Net.TLS.Enable {
+		t.Error("expected TLS to stay disabled for non-Event-Hub brokers")
+	}
+	if clientConfig.Net.SASL.Enable {
+		t.Error("expected SASL to stay disabled for non-Event-Hub brokers")
+	}
+}
+
 func TestConfig_ObtainValuesFromEnv_Roundtrip(t *testing.T) {
 	group := "orders-group"
 	t.Setenv(DefaultKeyKafkaTopicsConfig, `{

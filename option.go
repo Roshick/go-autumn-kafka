@@ -54,22 +54,7 @@ func WithTuning(tune func(*sarama.Config)) Option {
 // Event Hubs requires.
 func WithAzureEventHub(connectionString string) Option {
 	return optionFunc(func(c *clientConfigurator) {
-		c.config.Net.TLS.Enable = true
-		c.config.Net.KeepAlive = 180000
-
-		c.config.Net.SASL.Enable = true
-		c.config.Net.SASL.Mechanism = sarama.SASLTypePlaintext
-		c.config.Net.SASL.User = "$ConnectionString"
-		c.config.Net.SASL.Password = connectionString
-		// Event Hubs implements the V0 SASL handshake only, and sarama
-		// requires the ApiVersions request to be disabled whenever the
-		// V0 handshake is used.
-		c.config.Net.SASL.Version = sarama.SASLHandshakeV0
-		c.config.ApiVersionsRequest = false
-
-		c.config.Producer.Compression = sarama.CompressionNone
-		c.config.Producer.Timeout = 60000
-		c.config.Producer.MaxMessageBytes = 1000000
+		applyAzureEventHubConfig(c.config, connectionString)
 	})
 }
 

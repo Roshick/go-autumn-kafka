@@ -144,10 +144,82 @@ func normalizeAuthType(authType string) (string, error) {
 	}
 }
 
+// Azure Event Hubs detection and configuration.
+const (
+	// azureEventHubDomain is the domain of all Azure Event Hubs (and
+	// Service Bus) Kafka endpoints; broker addresses containing it are
+	// treated as Event Hubs.
+	azureEventHubDomain = ".servicebus.windows.net"
+	// azureEventHubSASLUser is the fixed SASL username Event Hubs
+	// requires; the connection string is passed as the password.
+	azureEventHubSASLUser = "$ConnectionString"
+)
+
+// isAzureEventHub reports whether any broker address points at Azure Event
+// Hubs, which allows the Event Hub specific client configuration to be
+// applied automatically.
+func isAzureEventHub(topicConfig TopicConfig) bool {
+	for _, broker := range topicConfig.Brokers {
+		if strings.Contains(broker, azureEventHubDomain) {
+			return true
+		}
+	}
+	return false
+}
+
+// buildAzureEventHubConfig builds the sarama configuration for a topic
+// whose brokers point at Azure Event Hubs. The connection string is taken
+// from the topic config's password (via password or passwordEnvVar).
+func buildAzureEventHubConfig(topicConfig TopicConfig) (*sarama.Config, error) {
+	if topicConfig.Username != "" && topicConfig.Username != azureEventHubSASLUser {
+		return nil, fmt.Errorf(
+			"kafka topic %s: azure event hub auto-detected but username %q is set; the username must be omitted or be %q",
+			topicConfig.Topic, topicConfig.Username, azureEventHubSASLUser,
+		)
+	}
+	if topicConfig.Password == "" {
+		return nil, fmt.Errorf(
+			"kafka topic %s: azure event hub auto-detected but no connection string is configured; set passwordEnvVar to the connection string environment variable",
+			topicConfig.Topic,
+		)
+	}
+	clientConfig := sarama.NewConfig()
+	applyAzureEventHubConfig(clientConfig, topicConfig.Password)
+	return clientConfig, nil
+}
+
+// applyAzureEventHubConfig applies the settings that Azure Event Hubs
+// expects: TLS with SASL/PLAIN authentication (the fixed "$ConnectionString"
+// username and the connection string as the password, using the V0 handshake
+// Event Hubs implements), an aggressive keep-alive to keep the load balancer
+// from dropping idle connections, no compression, a 60s produce timeout and
+// a 1MB max message size.
+func applyAzureEventHubConfig(clientConfig *sarama.Config, connectionString string) {
+	clientConfig.Net.TLS.Enable = true
+	clientConfig.Net.KeepAlive = 180000
+
+	clientConfig.Net.SASL.Enable = true
+	clientConfig.Net.SASL.Mechanism = sarama.SASLTypePlaintext
+	clientConfig.Net.SASL.User = azureEventHubSASLUser
+	clientConfig.Net.SASL.Password = connectionString
+	// Event Hubs implements the V0 SASL handshake only, and sarama
+	// requires the ApiVersions request to be disabled whenever the
+	// V0 handshake is used.
+	clientConfig.Net.SASL.Version = sarama.SASLHandshakeV0
+	clientConfig.ApiVersionsRequest = false
+
+	clientConfig.Producer.Compression = sarama.CompressionNone
+	clientConfig.Producer.Timeout = 60000
+	clientConfig.Producer.MaxMessageBytes = 1000000
+}
+
 func buildClientConfig(
 	topicConfig TopicConfig,
 ) (*sarama.Config, error) {
 	clientConfig := sarama.NewConfig()
+	if isAzureEventHub(topicConfig) {
+		return buildAzureEventHubConfig(topicConfig)
+	}
 	if topicConfig.Username == "" && topicConfig.Password == "" {
 		// No credentials configured: talk to the cluster without SASL
 		// (useful for local development and in-cluster setups).

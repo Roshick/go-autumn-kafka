@@ -278,6 +278,28 @@ KAFKA_TOPICS_CONFIG: |
   }
 ```
 
+### Azure Event Hubs
+
+Broker addresses containing `.servicebus.windows.net` are auto-detected as Azure Event Hubs and get the exact client configuration the namespace expects: TLS, SASL/PLAIN with the fixed `$ConnectionString` username and your connection string as the password (using the V0 SASL handshake Event Hubs implements), an aggressive keep-alive to survive the load balancer's idle timeout, no compression, a 60s produce timeout and a 1MB max message size.
+
+The connection string is provided like any other password — via `password` or `passwordEnvVar` — and no `username` is needed:
+
+```yaml
+KAFKA_TOPICS_CONFIG: |
+  {
+    "events": {
+      "topic": "events",
+      "brokers": [
+        "my-namespace.servicebus.windows.net:9093"
+      ],
+      "passwordEnvVar": "EVENT_HUBS_CONNECTION_STRING",
+      "authType": "PLAIN"
+    }
+  }
+```
+
+For programmatic use, the same preset is available as the [`WithAzureEventHub(connectionString)`](#options) option.
+
 ## Migrating from 0.x
 
 v1.0.0 is a breaking release. Changes from 0.x:
