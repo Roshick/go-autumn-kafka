@@ -37,32 +37,49 @@ func CreateSyncProducer[V any](
 }
 
 func (p *SyncProducer[V]) Produce(
-	_ context.Context,
+	ctx context.Context,
 	key *string,
 	value *V,
 ) error {
-	var keyBytes []byte
-	if key != nil {
-		keyBytes = []byte(*key)
-	}
-	var valueBytes []byte
-	if value != nil {
-		var err error
-		valueBytes, err = json.Marshal(*value)
-		if err != nil {
-			return err
-		}
-	}
-	message := sarama.ProducerMessage{
-		Topic: p.topic,
-		Key:   sarama.ByteEncoder(keyBytes),
-		Value: sarama.ByteEncoder(valueBytes),
-	}
-
-	if _, _, err := p.client.SendMessage(&message); err != nil {
+	message, err := buildProducerMessage(p.topic, key, value)
+	if err != nil {
 		return err
 	}
-	return nil
+
+	type sendResult struct {
+		err error
+	}
+	results := make(chan sendResult, 1)
+	go func() {
+		_, _, err := p.client.SendMessage(message)
+		results <- sendResult{err: err}
+	}()
+
+	select {
+	case result := <-results:
+		return result.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// buildProducerMessage marshals the typed value into a sarama producer message.
+// Shared between the sync and the async producer.
+func buildProducerMessage[V any](topic string, key *string, value *V) (*sarama.ProducerMessage, error) {
+	message := &sarama.ProducerMessage{
+		Topic: topic,
+	}
+	if key != nil {
+		message.Key = sarama.StringEncoder(*key)
+	}
+	if value != nil {
+		valueBytes, err := json.Marshal(*value)
+		if err != nil {
+			return nil, err
+		}
+		message.Value = sarama.ByteEncoder(valueBytes)
+	}
+	return message, nil
 }
 
 func (p *SyncProducer[E]) Close(ctx context.Context) {
