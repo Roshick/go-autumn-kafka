@@ -110,24 +110,32 @@ func (h *groupHandler[E]) ConsumeClaim(
 				return nil
 			}
 			timestamp := message.Timestamp.UTC()
-			key := new(string)
+			var key *string
 			if message.Key != nil {
-				*key = string(message.Key)
+				k := string(message.Key)
+				key = &k
 			}
-			event := new(E)
 			if message.Value != nil {
-				if err := json.Unmarshal(message.Value, &event); err != nil {
+				event := new(E)
+				if err := json.Unmarshal(message.Value, event); err != nil {
+					// The event cannot be decoded into the expected type, so
+					// invoking the callback with a (possibly zero) event would
+					// only pass along garbage. Log and skip the message instead.
+					// The message is still marked as processed so a poison
+					// message does not block or loop on every rebalance.
 					aulogging.Logger.Ctx(session.Context()).Warn().WithErr(err).
-						Printf("failed to unmarshal event key = %s, value = %s, timestamp = %v, topic = %s",
-							key, event, timestamp, message.Topic)
+						Printf("skipping event that failed to unmarshal key = %v, value = %s, timestamp = %v, topic = %s",
+							key, message.Value, timestamp, message.Topic)
+					session.MarkMessage(message, "")
+					continue
 				}
-			}
-			if err := h.receiveCallback(session.Context(), key, event, timestamp); err != nil {
-				aulogging.Logger.Ctx(session.Context()).Warn().WithErr(err).
-					Printf("failed to perform callback on event key = %s, value = %s, timestamp = %v, topic = %s",
-						key, event, timestamp, message.Topic)
-			} else {
-				session.MarkMessage(message, "")
+				if err := h.receiveCallback(session.Context(), key, event, timestamp); err != nil {
+					aulogging.Logger.Ctx(session.Context()).Warn().WithErr(err).
+						Printf("failed to perform callback on event key = %v, value = %s, timestamp = %v, topic = %s",
+							key, message.Value, timestamp, message.Topic)
+				} else {
+					session.MarkMessage(message, "")
+				}
 			}
 		// Should return when `session.Context()` is done.
 		// If not, will raise `ErrRebalanceInProgress` or `read tcp <ip>:<port>: i/o timeout` when kafka rebalance. see:
