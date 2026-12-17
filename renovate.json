@@ -5,5 +5,9 @@
     ":automergePatch",
     ":automergeMinor"
   ],
-  "semanticCommits": "enabled"
+  "semanticCommits": "enabled",
+  "postUpdateOptions": [
+    "gomodTidy",
+    "gomodUpdateImportPaths"
+  ]
 }
