@@ -191,7 +191,7 @@ func TestSyncProduceReturnsMarshalError(t *testing.T) {
 	}
 }
 
-func TestSyncProduceReturnsOnCancelledContext(t *testing.T) {
+func TestSyncProduceReturnsOnCanceledContext(t *testing.T) {
 	release := make(chan struct{})
 	client := &fakeSyncProducer{
 		sent: make(chan *sarama.ProducerMessage, 1),
