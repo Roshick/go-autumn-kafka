@@ -36,6 +36,9 @@ func CreateConsumer[E any](
 	if err != nil {
 		return nil, fmt.Errorf("failed to create consumer group client: %s", err.Error())
 	}
+	// The initial offset from the environment config is applied first so
+	// that explicit options can override it.
+	clientConfig = applyOptions(clientConfig, WithInitialOffset(topicConfig.InitialOffset))
 	clientConfig = applyOptions(clientConfig, opts...)
 
 	client, err := sarama.NewConsumerGroup(topicConfig.Brokers, *topicConfig.ConsumerGroup, clientConfig)

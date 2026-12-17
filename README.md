@@ -177,6 +177,8 @@ func main() {
 
 The callback runs on an internal goroutine. Returning an error marks the message as unprocessed — it will be redelivered and the error is logged. Messages that fail to unmarshal into the event type are skipped (marked as processed) so a single poison message cannot block the partition forever.
 
+A brand-new consumer group starts at the newest offset by default; pass `kafka.WithInitialOffset(kafka.InitialOffsetOldest)` to replay the topic from the beginning (or set `"initialOffset": "oldest"` in the topic config).
+
 ### Options
 
 All three constructors accept functional options:
@@ -185,6 +187,7 @@ All three constructors accept functional options:
 |--------|-------------|
 | `kafka.WithAzureEventHub(connectionString)` | TLS on, SASL/PLAIN auth with the connection string, aggressive keep-alive, no compression, 60s produce timeout, 1MB max message size — the preset Azure Event Hub expects. |
 | `kafka.WithCompression(kafka.CompressionGzip)` | Set the producer compression codec (`none`, `gzip`, `snappy`, `lz4`, `zstd`). |
+| `kafka.WithInitialOffset(kafka.InitialOffsetOldest)` | Consumer only: where a new consumer group starts when it has no committed offset (`oldest` replays the topic's retained messages, `newest` — the default — only delivers messages produced after the group first joins). Existing groups with committed offsets are unaffected. |
 | `kafka.OnDeliverySuccess(func(ctx, kafka.DeliveryResult))` | Async producer only: invoked for every broker-acked message. |
 | `kafka.OnDeliveryError(func(ctx, error))` | Async producer only: invoked for every failed delivery. |
 | `kafka.WithTuning(func(*sarama.Config))` | Escape hatch for raw sarama configuration. Use only if you accept sarama as a direct dependency of your module. |
@@ -208,6 +211,24 @@ KAFKA_TOPICS_CONFIG: |
     }
   }
 ```
+
+Consumer groups additionally support an `initialOffset` field — either `newest` (default) or `oldest` (case-insensitive):
+
+```yaml
+KAFKA_TOPICS_CONFIG: |
+  {
+    "some-topic-config": {
+      "topic": "some-topic",
+      "brokers": [
+        "localhost:9092"
+      ],
+      "consumerGroup": "some-consumer-group",
+      "initialOffset": "oldest"
+    }
+  }
+```
+
+It controls where a **new** consumer group starts consuming when it has no previously committed offset: `oldest` replays the topic's retained messages, `newest` only delivers messages produced after the group first joins. Groups that already have committed offsets resume where they left off, regardless of this setting. It can also be set per-consumer with the `kafka.WithInitialOffset` option, which overrides the value from the environment.
 
 In your application, create a `kafka.Config`, parse it from the environment and look up topic configs by key:
 

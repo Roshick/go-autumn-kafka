@@ -126,3 +126,24 @@ func TestApplyOptionsSkipsNilAndAppliesInOrder(t *testing.T) {
 		t.Errorf("expected later option to win (Timeout = 222), got %d", config.Producer.Timeout)
 	}
 }
+
+func TestWithInitialOffset(t *testing.T) {
+	tests := []struct {
+		name     string
+		offset   InitialOffset
+		expected int64
+	}{
+		{"oldest", InitialOffsetOldest, sarama.OffsetOldest},
+		{"newest", InitialOffsetNewest, sarama.OffsetNewest},
+		{"unknown falls back to newest", InitialOffset("smallest"), sarama.OffsetNewest},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			config := applyOptions(sarama.NewConfig(), WithInitialOffset(test.offset))
+			if config.Consumer.Offsets.Initial != test.expected {
+				t.Errorf("expected Initial offset %d, got %d", test.expected, config.Consumer.Offsets.Initial)
+			}
+		})
+	}
+}
