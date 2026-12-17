@@ -169,7 +169,7 @@ func TestAsyncProduceReturnsOnMarshalError(t *testing.T) {
 	}
 }
 
-func TestAsyncProduceReturnsOnCancelledContext(t *testing.T) {
+func TestAsyncProduceReturnsOnCanceledContext(t *testing.T) {
 	producer := &AsyncProducer[asyncTestPayload]{
 		client: &blockedInputProducer{input: make(chan *sarama.ProducerMessage)},
 		topic:  "test-topic",
