@@ -36,6 +36,7 @@ type rawTopicConfig struct {
 	PasswordEnvVar *string  `json:"passwordEnvVar,omitempty"`
 	ConsumerGroup  *string  `json:"consumerGroup,omitempty"`
 	AuthType       string   `json:"authType"`
+	InitialOffset  string   `json:"initialOffset"`
 }
 
 // TopicConfig is the resolved configuration for a single topic.
@@ -48,6 +49,10 @@ type TopicConfig struct {
 	// AuthType is one of AuthTypePlain (default), AuthTypeScramSha256 or
 	// AuthTypeScramSha512.
 	AuthType string
+	// InitialOffset selects where a new consumer group starts consuming
+	// the topic when it has no previously committed offset. It is either
+	// InitialOffsetNewest (default) or InitialOffsetOldest.
+	InitialOffset InitialOffset
 }
 
 // Config holds the resolved configuration for all topics.
@@ -97,6 +102,11 @@ func parseTopicConfigs(jsonString string) (map[string]TopicConfig, error) {
 			return nil, fmt.Errorf("kafka topic %s: %w", rawConfig.Topic, err)
 		}
 
+		initialOffset, err := normalizeInitialOffset(rawConfig.InitialOffset)
+		if err != nil {
+			return nil, fmt.Errorf("kafka topic %s: %w", rawConfig.Topic, err)
+		}
+
 		topicConfigs[key] = TopicConfig{
 			Topic:         rawConfig.Topic,
 			Brokers:       rawConfig.Brokers,
@@ -104,6 +114,7 @@ func parseTopicConfigs(jsonString string) (map[string]TopicConfig, error) {
 			Password:      password,
 			ConsumerGroup: rawConfig.ConsumerGroup,
 			AuthType:      authType,
+			InitialOffset: initialOffset,
 		}
 	}
 	return topicConfigs, nil
@@ -141,6 +152,18 @@ func normalizeAuthType(authType string) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported authType %q, expected %s, %s or %s",
 			authType, AuthTypePlain, AuthTypeScramSha256, AuthTypeScramSha512)
+	}
+}
+
+func normalizeInitialOffset(initialOffset string) (InitialOffset, error) {
+	switch normalized := InitialOffset(strings.ToLower(strings.TrimSpace(initialOffset))); normalized {
+	case "", InitialOffsetNewest:
+		return InitialOffsetNewest, nil
+	case InitialOffsetOldest:
+		return InitialOffsetOldest, nil
+	default:
+		return "", fmt.Errorf("unsupported initialOffset %q, expected %q or %q",
+			initialOffset, InitialOffsetOldest, InitialOffsetNewest)
 	}
 }
 

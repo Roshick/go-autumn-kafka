@@ -94,6 +94,40 @@ func WithCompression(compression Compression) Option {
 	})
 }
 
+// InitialOffset selects where a new consumer group starts consuming a
+// partition for which it has no committed offset.
+// It exists so that WithInitialOffset does not leak sarama's
+// OffsetOldest/OffsetNewest sentinels into the public API.
+type InitialOffset string
+
+const (
+	// InitialOffsetOldest starts from the oldest offset currently stored
+	// on the broker (replays the topic's retained messages).
+	InitialOffsetOldest InitialOffset = "oldest"
+	// InitialOffsetNewest starts from the newest offset (only messages
+	// produced after the group first joins are delivered). This is the
+	// sarama default.
+	InitialOffsetNewest InitialOffset = "newest"
+)
+
+// WithInitialOffset sets the initial offset a new consumer group uses when
+// it has no previously committed offset for a partition (i.e. the first
+// time the group consumes the topic, or after the committed offsets have
+// expired). It does not affect existing groups that already have committed
+// offsets.
+func WithInitialOffset(offset InitialOffset) Option {
+	return optionFunc(func(c *clientConfigurator) {
+		c.config.Consumer.Offsets.Initial = initialOffsetToSarama(offset)
+	})
+}
+
+func initialOffsetToSarama(offset InitialOffset) int64 {
+	if offset == InitialOffsetOldest {
+		return sarama.OffsetOldest
+	}
+	return sarama.OffsetNewest
+}
+
 // OnDeliverySuccess registers a callback that is invoked for every message
 // the async producer has successfully delivered (broker ack received).
 // It runs on an internal goroutine. Without this option, successful

@@ -320,3 +320,40 @@ func TestConfig_ObtainValuesFromEnv_MissingEnvDefaultsToEmpty(t *testing.T) {
 		t.Errorf("expected no topics, got %v", config.Topics)
 	}
 }
+
+func TestParseTopicConfigs_InitialOffsetDefaultsToNewest(t *testing.T) {
+	configs, err := parseTopicConfigs(`{
+		"orders": {"topic": "orders", "brokers": ["localhost:9092"]}
+	}`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if configs["orders"].InitialOffset != InitialOffsetNewest {
+		t.Errorf("expected %q, got %q", InitialOffsetNewest, configs["orders"].InitialOffset)
+	}
+}
+
+func TestParseTopicConfigs_InitialOffsetIsNormalized(t *testing.T) {
+	configs, err := parseTopicConfigs(`{
+		"orders": {"topic": "orders", "brokers": ["localhost:9092"], "initialOffset": " OLDEST "},
+		"events": {"topic": "events", "brokers": ["localhost:9092"], "initialOffset": "Newest"}
+	}`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if configs["orders"].InitialOffset != InitialOffsetOldest {
+		t.Errorf("expected %q, got %q", InitialOffsetOldest, configs["orders"].InitialOffset)
+	}
+	if configs["events"].InitialOffset != InitialOffsetNewest {
+		t.Errorf("expected %q, got %q", InitialOffsetNewest, configs["events"].InitialOffset)
+	}
+}
+
+func TestParseTopicConfigs_InvalidInitialOffsetErrors(t *testing.T) {
+	_, err := parseTopicConfigs(`{
+		"orders": {"topic": "orders", "brokers": ["localhost:9092"], "initialOffset": "smallest"}
+	}`)
+	if err == nil {
+		t.Fatal("expected error for unsupported initialOffset, got nil")
+	}
+}
