@@ -6,6 +6,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/IBM/sarama"
 	"github.com/caarlos0/env/v11"
@@ -49,9 +50,9 @@ type TopicConfig struct {
 	// AuthType is one of AuthTypePlain (default), AuthTypeScramSha256 or
 	// AuthTypeScramSha512.
 	AuthType string
-	// InitialOffset selects where a new consumer group starts consuming
-	// the topic when it has no previously committed offset. It is either
-	// InitialOffsetNewest (default) or InitialOffsetOldest.
+	// InitialOffset selects where a consumer starts consuming a partition
+	// when Kafka has no committed offset. It is either InitialOffsetNewest
+	// (default) or InitialOffsetOldest.
 	InitialOffset InitialOffset
 }
 
@@ -192,18 +193,13 @@ func isAzureEventHub(topicConfig TopicConfig) bool {
 
 // buildAzureEventHubConfig builds the sarama configuration for a topic
 // whose brokers point at Azure Event Hubs. The connection string is taken
-// from the topic config's password (via password or passwordEnvVar).
+// from the topic config's password (via password or passwordEnvVar), or can
+// be supplied later by an option.
 func buildAzureEventHubConfig(topicConfig TopicConfig) (*sarama.Config, error) {
 	if topicConfig.Username != "" && topicConfig.Username != azureEventHubSASLUser {
 		return nil, fmt.Errorf(
 			"kafka topic %s: azure event hub auto-detected but username %q is set; the username must be omitted or be %q",
 			topicConfig.Topic, topicConfig.Username, azureEventHubSASLUser,
-		)
-	}
-	if topicConfig.Password == "" {
-		return nil, fmt.Errorf(
-			"kafka topic %s: azure event hub auto-detected but no connection string is configured; set passwordEnvVar to the connection string environment variable",
-			topicConfig.Topic,
 		)
 	}
 	clientConfig := sarama.NewConfig()
@@ -219,7 +215,7 @@ func buildAzureEventHubConfig(topicConfig TopicConfig) (*sarama.Config, error) {
 // a 1MB max message size.
 func applyAzureEventHubConfig(clientConfig *sarama.Config, connectionString string) {
 	clientConfig.Net.TLS.Enable = true
-	clientConfig.Net.KeepAlive = 180000
+	clientConfig.Net.KeepAlive = 180 * time.Second
 
 	clientConfig.Net.SASL.Enable = true
 	clientConfig.Net.SASL.Mechanism = sarama.SASLTypePlaintext
@@ -232,37 +228,58 @@ func applyAzureEventHubConfig(clientConfig *sarama.Config, connectionString stri
 	clientConfig.ApiVersionsRequest = false
 
 	clientConfig.Producer.Compression = sarama.CompressionNone
-	clientConfig.Producer.Timeout = 60000
+	clientConfig.Producer.Timeout = 60 * time.Second
 	clientConfig.Producer.MaxMessageBytes = 1000000
 }
 
 func buildClientConfig(
 	topicConfig TopicConfig,
 ) (*sarama.Config, error) {
+	configurator, err := buildClientConfigurator(topicConfig)
+	if err != nil {
+		return nil, err
+	}
+	return configurator.config, nil
+}
+
+func buildClientConfigurator(topicConfig TopicConfig, opts ...Option) (*clientConfigurator, error) {
 	clientConfig := sarama.NewConfig()
 	if isAzureEventHub(topicConfig) {
-		return buildAzureEventHubConfig(topicConfig)
+		var err error
+		clientConfig, err = buildAzureEventHubConfig(topicConfig)
+		if err != nil {
+			return nil, err
+		}
+	} else if topicConfig.Username != "" || topicConfig.Password != "" {
+		clientConfig.Net.SASL.User = topicConfig.Username
+		clientConfig.Net.SASL.Password = topicConfig.Password
+		clientConfig.Net.SASL.Enable = true
+		authType := sarama.SASLMechanism(topicConfig.AuthType)
+		if authType == "" {
+			// Default to PLAIN if no mechanism is configured.
+			authType = sarama.SASLTypePlaintext
+		}
+		clientConfig.Net.SASL.Mechanism = authType
+		if authType == sarama.SASLTypeSCRAMSHA256 && clientConfig.Net.SASL.SCRAMClientGeneratorFunc == nil {
+			clientConfig.Net.SASL.SCRAMClientGeneratorFunc = newSha256ScramClient
+		}
+		if authType == sarama.SASLTypeSCRAMSHA512 && clientConfig.Net.SASL.SCRAMClientGeneratorFunc == nil {
+			clientConfig.Net.SASL.SCRAMClientGeneratorFunc = newSha512ScramClient
+		}
 	}
-	if topicConfig.Username == "" && topicConfig.Password == "" {
-		// No credentials configured: talk to the cluster without SASL
-		// (useful for local development and in-cluster setups).
-		clientConfig.Net.SASL.Enable = false
-		return clientConfig, nil
+
+	configurator := &clientConfigurator{config: clientConfig}
+	for _, opt := range opts {
+		if opt != nil {
+			opt.apply(configurator)
+		}
 	}
-	clientConfig.Net.SASL.User = topicConfig.Username
-	clientConfig.Net.SASL.Password = topicConfig.Password
-	clientConfig.Net.SASL.Enable = true
-	authType := sarama.SASLMechanism(topicConfig.AuthType)
-	if authType == "" {
-		// Default to PLAIN if no mechanism is configured.
-		authType = sarama.SASLTypePlaintext
+
+	if isAzureEventHub(topicConfig) && configurator.config.Net.SASL.Password == "" {
+		return nil, fmt.Errorf(
+			"kafka topic %s: azure event hub auto-detected but no connection string is configured; set passwordEnvVar or pass WithAzureEventHub(connectionString)",
+			topicConfig.Topic,
+		)
 	}
-	clientConfig.Net.SASL.Mechanism = authType
-	if authType == sarama.SASLTypeSCRAMSHA256 && clientConfig.Net.SASL.SCRAMClientGeneratorFunc == nil {
-		clientConfig.Net.SASL.SCRAMClientGeneratorFunc = newSha256ScramClient
-	}
-	if authType == sarama.SASLTypeSCRAMSHA512 && clientConfig.Net.SASL.SCRAMClientGeneratorFunc == nil {
-		clientConfig.Net.SASL.SCRAMClientGeneratorFunc = newSha512ScramClient
-	}
-	return clientConfig, nil
+	return configurator, nil
 }

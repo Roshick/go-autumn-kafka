@@ -2,6 +2,7 @@ package kafka
 
 import (
 	"testing"
+	"time"
 
 	"github.com/IBM/sarama"
 )
@@ -233,18 +234,73 @@ func TestBuildClientConfig_AzureEventHub_AutoDetected(t *testing.T) {
 	if clientConfig.ApiVersionsRequest {
 		t.Error("expected ApiVersionsRequest to be disabled")
 	}
-	if clientConfig.Net.KeepAlive != 180000 {
+	if clientConfig.Net.KeepAlive != 180*time.Second {
 		t.Errorf("unexpected keep alive %v", clientConfig.Net.KeepAlive)
 	}
 	if clientConfig.Producer.Compression != sarama.CompressionNone {
 		t.Error("expected compression to be disabled")
 	}
-	if clientConfig.Producer.Timeout != 60000 {
+	if clientConfig.Producer.Timeout != 60*time.Second {
 		t.Errorf("unexpected producer timeout %v", clientConfig.Producer.Timeout)
 	}
 	if clientConfig.Producer.MaxMessageBytes != 1000000 {
 		t.Errorf("unexpected max message bytes %v", clientConfig.Producer.MaxMessageBytes)
 	}
+	if err := clientConfig.Validate(); err != nil {
+		t.Errorf("Event Hubs config is rejected by Sarama: %v", err)
+	}
+}
+
+func TestBuildClientConfigurator_AzureEventHubOptionOnlyCredentials(t *testing.T) {
+	const connectionString = "Endpoint=sb://example.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessSecret=c3VwZXItc2VjcmV0"
+	topicConfig := TopicConfig{
+		Topic:   "orders",
+		Brokers: []string{"my-namespace.servicebus.windows.net:9093"},
+	}
+
+	t.Run("option supplies connection string", func(t *testing.T) {
+		configurator, err := buildClientConfigurator(topicConfig, WithAzureEventHub(connectionString))
+		if err != nil {
+			t.Fatalf("expected the option to provide credentials: %v", err)
+		}
+		config := configurator.config
+		if config.Net.SASL.Password != connectionString || config.Net.SASL.User != azureEventHubSASLUser {
+			t.Fatal("expected Event Hubs SASL credentials to come from the option")
+		}
+		if !config.Net.TLS.Enable || config.Net.SASL.Version != sarama.SASLHandshakeV0 || config.ApiVersionsRequest {
+			t.Fatal("expected the Event Hubs TLS and SASL V0 preset to remain enabled")
+		}
+		if config.Producer.Timeout != 60*time.Second || config.Net.KeepAlive != 180*time.Second || config.Producer.MaxMessageBytes != 1000000 {
+			t.Fatal("expected the Event Hubs timeout, keep-alive and message-size settings to remain unchanged")
+		}
+		if err := config.Validate(); err != nil {
+			t.Fatalf("Event Hubs config is rejected by Sarama: %v", err)
+		}
+	})
+
+	t.Run("option order is preserved", func(t *testing.T) {
+		beforeAzure, err := buildClientConfigurator(topicConfig,
+			WithTuning(func(config *sarama.Config) { config.Producer.Timeout = 15 * time.Second }),
+			WithAzureEventHub(connectionString),
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if beforeAzure.config.Producer.Timeout != 60*time.Second {
+			t.Errorf("expected later Event Hubs option to override timeout, got %v", beforeAzure.config.Producer.Timeout)
+		}
+
+		afterAzure, err := buildClientConfigurator(topicConfig,
+			WithAzureEventHub(connectionString),
+			WithTuning(func(config *sarama.Config) { config.Producer.Timeout = 15 * time.Second }),
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if afterAzure.config.Producer.Timeout != 15*time.Second {
+			t.Errorf("expected later tuning option to override timeout, got %v", afterAzure.config.Producer.Timeout)
+		}
+	})
 }
 
 func TestBuildClientConfig_AzureEventHub_WrongUsernameErrors(t *testing.T) {

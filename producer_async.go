@@ -30,26 +30,25 @@ type AsyncProducer[V any] struct {
 	deliverySuccess func(ctx context.Context, info DeliveryResult)
 	deliveryError   func(ctx context.Context, err error)
 
-	drainWG sync.WaitGroup
+	lifecycle producerLifecycle
+	drainWG   sync.WaitGroup
+
+	closeOnce sync.Once
+	closeDone chan struct{}
 }
+
+type asyncCallbackContextKey struct{}
 
 func CreateAsyncProducer[V any](
 	ctx context.Context,
 	topicConfig TopicConfig,
 	opts ...Option,
 ) (*AsyncProducer[V], error) {
-	clientConfig, err := buildClientConfig(topicConfig)
+	configurator, err := buildClientConfigurator(topicConfig, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create async producer client: %s", err.Error())
 	}
-	configurator := &clientConfigurator{config: clientConfig}
-	for _, opt := range opts {
-		if opt == nil {
-			continue
-		}
-		opt.apply(configurator)
-	}
-	clientConfig = configurator.config
+	clientConfig := configurator.config
 	clientConfig.Producer.Return.Errors = true
 	clientConfig.Producer.Return.Successes = true
 
@@ -83,12 +82,19 @@ func (p *AsyncProducer[V]) Produce(
 	if err != nil {
 		return err
 	}
+	closeSignal, acquired := p.lifecycle.acquire()
+	if !acquired {
+		return ErrProducerClosed
+	}
+	defer p.lifecycle.release()
 
 	select {
 	case p.client.Input() <- message:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-closeSignal:
+		return ErrProducerClosed
 	}
 }
 
@@ -119,7 +125,7 @@ func (p *AsyncProducer[V]) drainResults(ctx context.Context) {
 				}
 			}
 			if p.deliverySuccess != nil {
-				p.deliverySuccess(ctx, info)
+				p.deliverySuccess(context.WithValue(ctx, asyncCallbackContextKey{}, p), info)
 			} else {
 				aulogging.Logger.Ctx(ctx).Debug().
 					Printf("kafka message delivered to topic = %s, partition = %d, offset = %d",
@@ -131,7 +137,7 @@ func (p *AsyncProducer[V]) drainResults(ctx context.Context) {
 				continue
 			}
 			if p.deliveryError != nil {
-				p.deliveryError(ctx, producerErr.Err)
+				p.deliveryError(context.WithValue(ctx, asyncCallbackContextKey{}, p), producerErr.Err)
 			} else {
 				aulogging.Logger.Ctx(ctx).Error().WithErr(producerErr.Err).
 					Print("failed to deliver kafka message")
@@ -141,11 +147,31 @@ func (p *AsyncProducer[V]) drainResults(ctx context.Context) {
 }
 
 // Close flushes pending messages (best effort), stops the delivery
-// callback goroutine and closes the producer.
+// callback goroutine and closes the producer. If ctx is canceled while the
+// producer is closing, closure continues in the background. When called from
+// a delivery callback with that callback's ctx, it initiates closure and
+// returns so the callback can finish and the results can be drained.
 func (p *AsyncProducer[V]) Close(ctx context.Context) {
-	err := p.client.Close()
-	if err != nil {
-		aulogging.Logger.Ctx(ctx).Warn().WithErr(err).Print("failed to close kafka producer")
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	p.drainWG.Wait()
+	p.lifecycle.beginClose()
+	p.closeOnce.Do(func() {
+		p.closeDone = make(chan struct{})
+		go func() {
+			p.lifecycle.wait()
+			p.client.AsyncClose()
+			p.drainWG.Wait()
+			close(p.closeDone)
+		}()
+	})
+
+	if ctx.Value(asyncCallbackContextKey{}) == p {
+		return
+	}
+	select {
+	case <-p.closeDone:
+	case <-ctx.Done():
+		aulogging.Logger.Ctx(ctx).Warn().WithErr(ctx.Err()).Print("timed out waiting for kafka producer to close")
+	}
 }

@@ -2,6 +2,7 @@ package kafka
 
 import (
 	"context"
+	"crypto/tls"
 
 	"github.com/IBM/sarama"
 )
@@ -40,6 +41,20 @@ func (f optionFunc) apply(c *clientConfigurator) {
 func WithTuning(tune func(*sarama.Config)) Option {
 	return optionFunc(func(c *clientConfigurator) {
 		tune(c.config)
+	})
+}
+
+// WithTLS enables TLS for the Kafka connection. A nil config uses the TLS
+// defaults. Clone the provided config so Sarama cannot mutate caller-owned
+// configuration.
+func WithTLS(config *tls.Config) Option {
+	return optionFunc(func(c *clientConfigurator) {
+		c.config.Net.TLS.Enable = true
+		if config == nil {
+			c.config.Net.TLS.Config = &tls.Config{}
+			return
+		}
+		c.config.Net.TLS.Config = config.Clone()
 	})
 }
 
@@ -94,8 +109,8 @@ func WithCompression(compression Compression) Option {
 	})
 }
 
-// InitialOffset selects where a new consumer group starts consuming a
-// partition for which it has no committed offset.
+// InitialOffset selects where a consumer starts consuming a partition for
+// which Kafka has no committed offset.
 // It exists so that WithInitialOffset does not leak sarama's
 // OffsetOldest/OffsetNewest sentinels into the public API.
 type InitialOffset string
@@ -104,17 +119,15 @@ const (
 	// InitialOffsetOldest starts from the oldest offset currently stored
 	// on the broker (replays the topic's retained messages).
 	InitialOffsetOldest InitialOffset = "oldest"
-	// InitialOffsetNewest starts from the newest offset (only messages
-	// produced after the group first joins are delivered). This is the
-	// sarama default.
+	// InitialOffsetNewest starts from the newest offset (messages produced
+	// before a partition with no committed offset joins or rejoins may be
+	// skipped). This is the sarama default.
 	InitialOffsetNewest InitialOffset = "newest"
 )
 
-// WithInitialOffset sets the initial offset a new consumer group uses when
-// it has no previously committed offset for a partition (i.e. the first
-// time the group consumes the topic, or after the committed offsets have
-// expired). It does not affect existing groups that already have committed
-// offsets.
+// WithInitialOffset sets the offset a consumer uses whenever Kafka has no
+// committed offset for a partition, including on first assignment or after
+// offsets expire. It does not affect partitions with committed offsets.
 func WithInitialOffset(offset InitialOffset) Option {
 	return optionFunc(func(c *clientConfigurator) {
 		c.config.Consumer.Offsets.Initial = initialOffsetToSarama(offset)

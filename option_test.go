@@ -2,7 +2,9 @@ package kafka
 
 import (
 	"context"
+	"crypto/tls"
 	"testing"
+	"time"
 
 	"github.com/IBM/sarama"
 )
@@ -48,17 +50,61 @@ func TestWithAzureEventHub(t *testing.T) {
 	if config.ApiVersionsRequest {
 		t.Error("expected ApiVersionsRequest to be disabled for the V0 SASL handshake")
 	}
-	if config.Net.KeepAlive != 180000 {
-		t.Errorf("expected KeepAlive = 180000, got %d", config.Net.KeepAlive)
+	if config.Net.KeepAlive != 180*time.Second {
+		t.Errorf("expected KeepAlive = 180s, got %v", config.Net.KeepAlive)
 	}
 	if config.Producer.Compression != sarama.CompressionNone {
 		t.Errorf("expected CompressionNone, got %v", config.Producer.Compression)
 	}
-	if config.Producer.Timeout != 60000 {
-		t.Errorf("expected Producer.Timeout = 60000, got %d", config.Producer.Timeout)
+	if config.Producer.Timeout != 60*time.Second {
+		t.Errorf("expected Producer.Timeout = 60s, got %v", config.Producer.Timeout)
 	}
 	if config.Producer.MaxMessageBytes != 1000000 {
 		t.Errorf("expected MaxMessageBytes = 1000000, got %d", config.Producer.MaxMessageBytes)
+	}
+}
+
+func TestWithTLSEnablesTLSAndClonesConfig(t *testing.T) {
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS13}
+	config := applyOptions(sarama.NewConfig(), WithTLS(tlsConfig))
+
+	if !config.Net.TLS.Enable {
+		t.Fatal("expected TLS to be enabled")
+	}
+	if config.Net.TLS.Config == tlsConfig {
+		t.Fatal("expected the supplied TLS config to be cloned")
+	}
+	if config.Net.TLS.Config.MinVersion != tls.VersionTLS13 {
+		t.Errorf("expected TLS minimum version TLS 1.3, got %d", config.Net.TLS.Config.MinVersion)
+	}
+	if config.Net.SASL.Enable {
+		t.Error("enabling TLS must not enable SASL")
+	}
+
+	defaultConfig := applyOptions(sarama.NewConfig(), WithTLS(nil))
+	if !defaultConfig.Net.TLS.Enable || defaultConfig.Net.TLS.Config == nil {
+		t.Error("expected nil TLS config to enable TLS with defaults")
+	}
+}
+
+func TestWithTLSDoesNotOverrideEventHubSASLHandshake(t *testing.T) {
+	const connectionString = "Endpoint=sb://example.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessSecret=c3VwZXItc2VjcmV0"
+	config := applyOptions(sarama.NewConfig(), WithAzureEventHub(connectionString), WithTLS(nil))
+
+	if !config.Net.TLS.Enable || config.Net.TLS.Config == nil {
+		t.Fatal("expected TLS to remain enabled")
+	}
+	if !config.Net.SASL.Enable || config.Net.SASL.Mechanism != sarama.SASLTypePlaintext {
+		t.Error("expected Event Hubs SASL/PLAIN settings to remain enabled")
+	}
+	if config.Net.SASL.User != azureEventHubSASLUser || config.Net.SASL.Password != connectionString {
+		t.Error("expected Event Hubs credentials to remain unchanged")
+	}
+	if config.Net.SASL.Version != sarama.SASLHandshakeV0 || config.ApiVersionsRequest {
+		t.Error("expected the Event Hubs V0 SASL handshake configuration to remain unchanged")
+	}
+	if err := config.Validate(); err != nil {
+		t.Errorf("Event Hubs config with TLS is rejected by Sarama: %v", err)
 	}
 }
 

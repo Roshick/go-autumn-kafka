@@ -11,9 +11,15 @@ import (
 	aulogging "github.com/StephanHCB/go-autumn-logging"
 )
 
+const (
+	callbackRetryBackoff = 100 * time.Millisecond
+	consumeRetryBackoff  = time.Second
+)
+
 // ReceiveCallback is invoked for every successfully unmarshalled event
-// consumed from the topic. Returning an error marks the message as
-// unprocessed (it will be redelivered); the error is logged.
+// consumed from the topic. Returning an error causes the same message to be
+// retried, in order, until it succeeds or the consumer session is canceled;
+// the error is logged.
 type ReceiveCallback[E any] func(ctx context.Context, key *string, event *E, timestamp time.Time) error
 
 type Consumer[E any] struct {
@@ -32,14 +38,11 @@ func CreateConsumer[E any](
 		return nil, fmt.Errorf("failed to create consumer group client: consumer group is missing or empty")
 	}
 
-	clientConfig, err := buildClientConfig(topicConfig)
+	configurator, err := buildClientConfigurator(topicConfig, append([]Option{WithInitialOffset(topicConfig.InitialOffset)}, opts...)...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create consumer group client: %s", err.Error())
 	}
-	// The initial offset from the environment config is applied first so
-	// that explicit options can override it.
-	clientConfig = applyOptions(clientConfig, WithInitialOffset(topicConfig.InitialOffset))
-	clientConfig = applyOptions(clientConfig, opts...)
+	clientConfig := configurator.config
 
 	client, err := sarama.NewConsumerGroup(topicConfig.Brokers, *topicConfig.ConsumerGroup, clientConfig)
 	if err != nil {
@@ -74,6 +77,9 @@ func (c *Consumer[E]) run(ctx context.Context) {
 	}()
 
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		// `Consume` should be called inside an infinite loop, when a
 		// server-side rebalance happens, the consumer session will need to be
 		// recreated to get the new claims
@@ -81,7 +87,15 @@ func (c *Consumer[E]) run(ctx context.Context) {
 			if errors.Is(err, sarama.ErrClosedConsumerGroup) {
 				return
 			}
+			if ctx.Err() != nil {
+				return
+			}
 			aulogging.Logger.Ctx(ctx).Error().WithErr(err).Print("kafka consumer returned with error")
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(consumeRetryBackoff):
+			}
 		}
 	}
 }
@@ -142,12 +156,28 @@ func (h *groupHandler[E]) ConsumeClaim(
 					session.MarkMessage(message, "")
 					continue
 				}
-				if err := h.receiveCallback(session.Context(), key, event, timestamp); err != nil {
-					aulogging.Logger.Ctx(session.Context()).Warn().WithErr(err).
-						Printf("failed to perform callback on event timestamp = %v, topic = %s, partition = %d, offset = %d",
-							timestamp, message.Topic, claim.Partition(), message.Offset)
-				} else {
-					session.MarkMessage(message, "")
+				for {
+					if err := h.receiveCallback(session.Context(), key, event, timestamp); err == nil {
+						session.MarkMessage(message, "")
+						break
+					} else {
+						aulogging.Logger.Ctx(session.Context()).Warn().WithErr(err).
+							Printf("failed to perform callback on event timestamp = %v, topic = %s, partition = %d, offset = %d",
+								timestamp, message.Topic, claim.Partition(), message.Offset)
+					}
+
+					timer := time.NewTimer(callbackRetryBackoff)
+					select {
+					case <-session.Context().Done():
+						if !timer.Stop() {
+							select {
+							case <-timer.C:
+							default:
+							}
+						}
+						return nil
+					case <-timer.C:
+					}
 				}
 			}
 		// Should return when `session.Context()` is done.

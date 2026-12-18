@@ -47,6 +47,68 @@ type blockedInputProducer struct {
 
 func (b *blockedInputProducer) Input() chan<- *sarama.ProducerMessage { return b.input }
 
+type lifecycleTestAsyncProducer struct {
+	sarama.AsyncProducer
+	input          chan *sarama.ProducerMessage
+	inputRequested chan struct{}
+	successes      chan *sarama.ProducerMessage
+	failures       chan *sarama.ProducerError
+	closeStarted   chan struct{}
+}
+
+func (p *lifecycleTestAsyncProducer) Input() chan<- *sarama.ProducerMessage {
+	select {
+	case p.inputRequested <- struct{}{}:
+	default:
+	}
+	return p.input
+}
+
+func (p *lifecycleTestAsyncProducer) Successes() <-chan *sarama.ProducerMessage { return p.successes }
+func (p *lifecycleTestAsyncProducer) Errors() <-chan *sarama.ProducerError      { return p.failures }
+
+func (p *lifecycleTestAsyncProducer) AsyncClose() {
+	close(p.closeStarted)
+	close(p.successes)
+	close(p.failures)
+}
+
+type blockingCloseAsyncProducer struct {
+	sarama.AsyncProducer
+	closeStarted chan struct{}
+	releaseClose chan struct{}
+	successes    chan *sarama.ProducerMessage
+	failures     chan *sarama.ProducerError
+	closeCalls   int
+}
+
+func (p *blockingCloseAsyncProducer) AsyncClose() {
+	p.closeCalls++
+	close(p.closeStarted)
+	<-p.releaseClose
+	close(p.successes)
+	close(p.failures)
+}
+
+func (p *blockingCloseAsyncProducer) Successes() <-chan *sarama.ProducerMessage { return p.successes }
+func (p *blockingCloseAsyncProducer) Errors() <-chan *sarama.ProducerError      { return p.failures }
+
+type notifyingAsyncProducer struct {
+	sarama.AsyncProducer
+	shutdownStarted chan struct{}
+}
+
+func (p *notifyingAsyncProducer) Close() error {
+	err := p.AsyncProducer.Close()
+	close(p.shutdownStarted)
+	return err
+}
+
+func (p *notifyingAsyncProducer) AsyncClose() {
+	p.AsyncProducer.AsyncClose()
+	close(p.shutdownStarted)
+}
+
 func TestAsyncProduceSuccessInvokesDeliveryCallback(t *testing.T) {
 	producer, client := newTestAsyncProducer(t)
 
@@ -156,6 +218,131 @@ func TestAsyncCloseWaitsForPendingResults(t *testing.T) {
 	}
 }
 
+func TestAsyncClosePreservesCallbacksWithSaramaProducer(t *testing.T) {
+	seedBroker := sarama.NewMockBroker(t, 1)
+	defer seedBroker.Close()
+	leader := sarama.NewMockBroker(t, 2)
+	defer leader.Close()
+
+	metadata := new(sarama.MetadataResponse)
+	metadata.AddBroker(leader.Addr(), leader.BrokerID())
+	metadata.AddTopicPartition("test-topic", 0, leader.BrokerID(), nil, nil, nil, sarama.ErrNoError)
+	seedBroker.Returns(metadata)
+	response := new(sarama.ProduceResponse)
+	response.AddTopicPartition("test-topic", 0, sarama.ErrNoError)
+	leader.Returns(response)
+	leader.Returns(response)
+
+	config := sarama.NewConfig()
+	config.ApiVersionsRequest = false
+	config.Producer.Return.Successes = true
+	client, err := sarama.NewAsyncProducer([]string{seedBroker.Addr()}, config)
+	if err != nil {
+		t.Fatalf("failed to create Sarama producer: %v", err)
+	}
+	tracked := &notifyingAsyncProducer{AsyncProducer: client, shutdownStarted: make(chan struct{})}
+	callbackStarted := make(chan struct{})
+	releaseCallback := make(chan struct{})
+	defer func() {
+		select {
+		case <-releaseCallback:
+		default:
+			close(releaseCallback)
+		}
+	}()
+	var callbacks int
+	producer := &AsyncProducer[asyncTestPayload]{client: tracked, topic: "test-topic"}
+	producer.deliverySuccess = func(ctx context.Context, info DeliveryResult) {
+		callbacks++
+		if callbacks == 1 {
+			close(callbackStarted)
+			<-releaseCallback
+		}
+	}
+	producer.drainWG.Add(1)
+	go producer.drainResults(context.Background())
+
+	if err := producer.Produce(context.Background(), nil, &asyncTestPayload{Hello: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-callbackStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first callback did not start")
+	}
+	if err := producer.Produce(context.Background(), nil, &asyncTestPayload{Hello: "second"}); err != nil {
+		t.Fatal(err)
+	}
+	closeDone := make(chan struct{})
+	go func() {
+		producer.Close(context.Background())
+		close(closeDone)
+	}()
+	select {
+	case <-tracked.shutdownStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("producer shutdown did not progress")
+	}
+	close(releaseCallback)
+	select {
+	case <-closeDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("producer shutdown did not finish")
+	}
+	if callbacks != 2 {
+		t.Fatalf("expected both delivery callbacks during shutdown, got %d", callbacks)
+	}
+}
+
+func TestAsyncCloseFromDeliveryCallbackDoesNotDeadlock(t *testing.T) {
+	producer, client := newTestAsyncProducer(t)
+	callbackReturned := make(chan struct{})
+	producer.deliverySuccess = func(ctx context.Context, info DeliveryResult) {
+		producer.Close(ctx)
+		close(callbackReturned)
+	}
+	client.ExpectInputAndSucceed()
+	if err := producer.Produce(context.Background(), nil, &asyncTestPayload{Hello: "world"}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	select {
+	case <-callbackReturned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close called from the delivery callback deadlocked")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	producer.Close(ctx)
+}
+
+func TestAsyncCloseHonorsContextAndCanBeRepeated(t *testing.T) {
+	client := &blockingCloseAsyncProducer{
+		closeStarted: make(chan struct{}),
+		releaseClose: make(chan struct{}),
+		successes:    make(chan *sarama.ProducerMessage),
+		failures:     make(chan *sarama.ProducerError),
+	}
+	producer := &AsyncProducer[asyncTestPayload]{client: client}
+	producer.drainWG.Add(1)
+	go producer.drainResults(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	producer.Close(ctx)
+	<-client.closeStarted
+	if client.closeCalls != 1 {
+		t.Fatalf("expected close to start once, got %d calls", client.closeCalls)
+	}
+
+	close(client.releaseClose)
+	producer.Close(context.Background())
+	if client.closeCalls != 1 {
+		t.Errorf("expected repeated Close to reuse the original shutdown, got %d calls", client.closeCalls)
+	}
+}
+
 func TestAsyncProduceReturnsOnMarshalError(t *testing.T) {
 	producer := &AsyncProducer[unmarshalablePayload]{
 		client: &blockedInputProducer{input: make(chan *sarama.ProducerMessage)},
@@ -181,5 +368,46 @@ func TestAsyncProduceReturnsOnCanceledContext(t *testing.T) {
 	err := producer.Produce(ctx, nil, &asyncTestPayload{Hello: "world"})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestAsyncCloseUnblocksEnqueueAndRejectsLateProduce(t *testing.T) {
+	client := &lifecycleTestAsyncProducer{
+		input:          make(chan *sarama.ProducerMessage),
+		inputRequested: make(chan struct{}, 1),
+		successes:      make(chan *sarama.ProducerMessage),
+		failures:       make(chan *sarama.ProducerError),
+		closeStarted:   make(chan struct{}),
+	}
+	producer := &AsyncProducer[asyncTestPayload]{client: client, topic: "test-topic"}
+	producer.drainWG.Add(1)
+	go producer.drainResults(context.Background())
+
+	produceResult := make(chan error, 1)
+	go func() {
+		produceResult <- producer.Produce(context.Background(), nil, &asyncTestPayload{Hello: "blocked"})
+	}()
+	select {
+	case <-client.inputRequested:
+	case <-time.After(5 * time.Second):
+		t.Fatal("produce did not reach the blocked input")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	producer.Close(ctx)
+	if ctx.Err() != nil {
+		t.Fatalf("producer did not close: %v", ctx.Err())
+	}
+	if err := <-produceResult; !errors.Is(err, ErrProducerClosed) {
+		t.Fatalf("expected blocked produce to stop during close, got %v", err)
+	}
+	if err := producer.Produce(context.Background(), nil, &asyncTestPayload{Hello: "late"}); !errors.Is(err, ErrProducerClosed) {
+		t.Fatalf("expected late produce to be rejected, got %v", err)
+	}
+	select {
+	case <-client.closeStarted:
+	default:
+		t.Fatal("expected Sarama shutdown to start")
 	}
 }
