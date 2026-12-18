@@ -3,6 +3,7 @@ package kafka
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 
 	"github.com/IBM/sarama"
 )
@@ -20,7 +21,9 @@ type Option interface {
 // clientConfigurator is the internal target of an Option: it owns the
 // sarama config plus the delivery callbacks of the async producer.
 type clientConfigurator struct {
-	config *sarama.Config
+	config           *sarama.Config
+	initialOffset    InitialOffset
+	initialOffsetSet bool
 	// deliverySuccess and deliveryError may be nil; the async producer
 	// then logs delivery outcomes instead of invoking callbacks.
 	deliverySuccess func(ctx context.Context, info DeliveryResult)
@@ -130,8 +133,19 @@ const (
 // offsets expire. It does not affect partitions with committed offsets.
 func WithInitialOffset(offset InitialOffset) Option {
 	return optionFunc(func(c *clientConfigurator) {
+		c.initialOffset = offset
+		c.initialOffsetSet = true
 		c.config.Consumer.Offsets.Initial = initialOffsetToSarama(offset)
 	})
+}
+
+func validateInitialOffset(offset InitialOffset) error {
+	switch offset {
+	case InitialOffsetOldest, InitialOffsetNewest:
+		return nil
+	default:
+		return fmt.Errorf("unsupported initial offset %q, expected %q or %q", offset, InitialOffsetOldest, InitialOffsetNewest)
+	}
 }
 
 func initialOffsetToSarama(offset InitialOffset) int64 {

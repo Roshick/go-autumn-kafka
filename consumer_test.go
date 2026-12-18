@@ -3,6 +3,7 @@ package kafka
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -87,6 +88,38 @@ type fakeConsumerGroup struct {
 	closed   bool
 	closeErr error
 	panicFn  func()
+}
+
+type waitingConsumerGroup struct {
+	*fakeConsumerGroup
+	started        chan struct{}
+	stopped        chan struct{}
+	release        chan struct{}
+	waitForRelease bool
+	mu             sync.Mutex
+	closedEarly    bool
+}
+
+func (f *waitingConsumerGroup) Consume(ctx context.Context, topics []string, handler sarama.ConsumerGroupHandler) error {
+	close(f.started)
+	if f.waitForRelease {
+		<-f.release
+	} else {
+		<-ctx.Done()
+	}
+	close(f.stopped)
+	return nil
+}
+
+func (f *waitingConsumerGroup) Close() error {
+	select {
+	case <-f.stopped:
+	default:
+		f.mu.Lock()
+		f.closedEarly = true
+		f.mu.Unlock()
+	}
+	return f.fakeConsumerGroup.Close()
 }
 
 func (f *fakeConsumerGroup) Consume(ctx context.Context, topics []string, handler sarama.ConsumerGroupHandler) error {
@@ -395,6 +428,7 @@ func TestRunReturnsWhenConsumerGroupIsClosed(t *testing.T) {
 	client := &fakeConsumerGroup{results: []error{sarama.ErrClosedConsumerGroup}}
 	consumer := &Consumer[consumerTestPayload]{
 		client:      client,
+		done:        make(chan struct{}),
 		topicConfig: TopicConfig{Topic: "test-topic", ConsumerGroup: ptrString("test-group")},
 		groupHandler: newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
 			return nil
@@ -412,12 +446,16 @@ func TestRunReturnsWhenConsumerGroupIsClosed(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("run did not return after ErrClosedConsumerGroup")
 	}
+	if err := consumer.Wait(context.Background()); !errors.Is(err, sarama.ErrClosedConsumerGroup) {
+		t.Errorf("expected Wait to report the terminal consumer group error, got %v", err)
+	}
 }
 
 func TestRunKeepsConsumingAfterTransientError(t *testing.T) {
 	client := &fakeConsumerGroup{results: []error{errors.New("transient broker error")}}
 	consumer := &Consumer[consumerTestPayload]{
 		client:      client,
+		done:        make(chan struct{}),
 		topicConfig: TopicConfig{Topic: "test-topic", ConsumerGroup: ptrString("test-group")},
 		groupHandler: newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
 			return nil
@@ -450,6 +488,7 @@ func TestRunStopsRetryingWhenContextIsCanceled(t *testing.T) {
 	client := &fakeConsumerGroup{results: []error{errors.New("transient broker error")}}
 	consumer := &Consumer[consumerTestPayload]{
 		client:      client,
+		done:        make(chan struct{}),
 		topicConfig: TopicConfig{Topic: "test-topic", ConsumerGroup: ptrString("test-group")},
 		groupHandler: newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
 			return nil
@@ -478,6 +517,7 @@ func TestRunRecoversPanic(t *testing.T) {
 	client := &fakeConsumerGroup{panicFn: func() { panic("boom") }}
 	consumer := &Consumer[consumerTestPayload]{
 		client:      client,
+		done:        make(chan struct{}),
 		topicConfig: TopicConfig{Topic: "test-topic", ConsumerGroup: ptrString("test-group")},
 		groupHandler: newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
 			return nil
@@ -500,6 +540,9 @@ func TestRunRecoversPanic(t *testing.T) {
 	// have crashed inside the goroutine instead of reaching this assertion.
 	if client.callCount() < 1 {
 		t.Error("expected Consume to have been called before the panic")
+	}
+	if err := consumer.Wait(context.Background()); err == nil || !strings.Contains(err.Error(), "panic in kafka consumer") {
+		t.Errorf("expected Wait to report the panic, got %v", err)
 	}
 }
 
@@ -536,13 +579,124 @@ func TestCreateConsumerRequiresConsumerGroup(t *testing.T) {
 	}
 }
 
-func TestConsumerCloseClosesClient(t *testing.T) {
-	client := &fakeConsumerGroup{}
-	consumer := &Consumer[consumerTestPayload]{client: client}
+func TestCreateConsumerRejectsInvalidInitialOffsetBeforeConnecting(t *testing.T) {
+	group := "test-group"
+	callback := func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
+		return nil
+	}
+	topicConfig := TopicConfig{
+		Topic:         "test-topic",
+		ConsumerGroup: &group,
+		InitialOffset: InitialOffset("smallest"),
+	}
 
-	consumer.Close(context.Background())
+	_, err := CreateConsumer[consumerTestPayload](context.Background(), topicConfig, callback)
+	if err == nil || !strings.Contains(err.Error(), "unsupported initial offset") {
+		t.Fatalf("expected an invalid initial offset error before broker connection, got %v", err)
+	}
 
-	if !client.isClosed() {
+	topicConfig.InitialOffset = InitialOffsetNewest
+	_, err = CreateConsumer[consumerTestPayload](context.Background(), topicConfig, callback, WithInitialOffset(InitialOffset("smallest")))
+	if err == nil || !strings.Contains(err.Error(), "unsupported initial offset") {
+		t.Fatalf("expected an invalid option offset error before broker connection, got %v", err)
+	}
+}
+
+func TestConsumerCloseCancelsLoopAndWaitsForClientClose(t *testing.T) {
+	group := &waitingConsumerGroup{
+		fakeConsumerGroup: &fakeConsumerGroup{},
+		started:           make(chan struct{}),
+		stopped:           make(chan struct{}),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	consumer := &Consumer[consumerTestPayload]{client: group, cancel: cancel, done: make(chan struct{})}
+	go consumer.run(ctx)
+	select {
+	case <-group.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("consumer loop did not start")
+	}
+
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer closeCancel()
+	var closeWG sync.WaitGroup
+	closeWG.Add(2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			defer closeWG.Done()
+			consumer.Close(closeCtx)
+		}()
+	}
+	closeWG.Wait()
+	if closeCtx.Err() != nil {
+		t.Fatalf("consumer did not close in time: %v", closeCtx.Err())
+	}
+
+	if !group.fakeConsumerGroup.isClosed() {
 		t.Error("expected the underlying consumer group to be closed")
+	}
+	group.mu.Lock()
+	closedEarly := group.closedEarly
+	group.mu.Unlock()
+	if closedEarly {
+		t.Error("underlying consumer group closed before the consume loop unwound")
+	}
+}
+
+func TestConsumerWaitReturnsClientCloseError(t *testing.T) {
+	client := &fakeConsumerGroup{closeErr: errors.New("close failure")}
+	ctx, cancel := context.WithCancel(context.Background())
+	consumer := &Consumer[consumerTestPayload]{client: client, cancel: cancel, done: make(chan struct{})}
+	go consumer.run(ctx)
+	cancel()
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer waitCancel()
+	if err := consumer.Wait(waitCtx); err == nil || !strings.Contains(err.Error(), "failed to close kafka consumer") {
+		t.Fatalf("expected Wait to report the Sarama close error, got %v", err)
+	}
+}
+
+func TestConsumerCloseHonorsContextAndWaitsCanBeRetried(t *testing.T) {
+	group := &waitingConsumerGroup{
+		fakeConsumerGroup: &fakeConsumerGroup{},
+		started:           make(chan struct{}),
+		stopped:           make(chan struct{}),
+		release:           make(chan struct{}),
+		waitForRelease:    true,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	consumer := &Consumer[consumerTestPayload]{client: group, cancel: cancel, done: make(chan struct{})}
+	go consumer.run(ctx)
+	select {
+	case <-group.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("consumer loop did not start")
+	}
+
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer closeCancel()
+	consumer.Close(closeCtx)
+	if closeCtx.Err() == nil {
+		t.Fatal("expected Close to return when its context expires")
+	}
+	if group.fakeConsumerGroup.isClosed() {
+		t.Fatal("underlying consumer group closed before the consume loop unwound")
+	}
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer waitCancel()
+	if err := consumer.Wait(waitCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected Wait to honor its context, got %v", err)
+	}
+
+	close(group.release)
+	waitCtx2, waitCancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer waitCancel2()
+	if err := consumer.Wait(waitCtx2); err != nil {
+		t.Fatalf("expected consumer shutdown to complete after release, got %v", err)
+	}
+	if !group.fakeConsumerGroup.isClosed() {
+		t.Error("expected the underlying consumer group to close after the consume loop unwound")
 	}
 }

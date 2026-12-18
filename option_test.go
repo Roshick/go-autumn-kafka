@@ -181,7 +181,6 @@ func TestWithInitialOffset(t *testing.T) {
 	}{
 		{"oldest", InitialOffsetOldest, sarama.OffsetOldest},
 		{"newest", InitialOffsetNewest, sarama.OffsetNewest},
-		{"unknown falls back to newest", InitialOffset("smallest"), sarama.OffsetNewest},
 	}
 
 	for _, test := range tests {
@@ -191,5 +190,17 @@ func TestWithInitialOffset(t *testing.T) {
 				t.Errorf("expected Initial offset %d, got %d", test.expected, config.Consumer.Offsets.Initial)
 			}
 		})
+	}
+}
+
+func TestWithInitialOffsetRejectsInvalidValue(t *testing.T) {
+	configurator := &clientConfigurator{config: sarama.NewConfig()}
+	WithInitialOffset(InitialOffset("smallest")).apply(configurator)
+
+	if !configurator.initialOffsetSet {
+		t.Fatal("expected the configured initial offset to be recorded")
+	}
+	if err := validateInitialOffset(configurator.initialOffset); err == nil {
+		t.Fatal("expected an error for an unsupported initial offset")
 	}
 }
