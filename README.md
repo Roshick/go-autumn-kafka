@@ -177,6 +177,32 @@ func main() {
 
 The callback runs on an internal goroutine. Returning an error causes that same message to be retried, in partition order, after a short backoff; later messages in the partition are not processed until the callback succeeds or the consumer session is canceled. On cancellation, the failed message remains unmarked and Kafka can redeliver it in a later session. Messages that fail to unmarshal into the event type are logged, skipped, and marked as processed so a single malformed message cannot block the partition forever. This intentionally discards malformed records; route such records to a dead-letter topic before marking them if they must be retained.
 
+`Close(ctx)` cancels the consumer's owned context and waits for the consume loop and Sarama group to stop. If `ctx` expires, shutdown continues in the background; `Wait(ctx)` can be used to observe completion and returns terminal errors, including an unexpected closed group, panic, or Sarama close failure. Transient consume errors continue to be retried, and callbacks should return when their context is canceled so shutdown can complete promptly.
+
+To run the rebalance and offset-resume integration test locally, start a single-node Kafka broker with Podman (replace `podman` with `docker` if preferred):
+
+```sh
+podman run --detach --rm --name go-autumn-kafka-test -p 9092:9092 \
+  -e CLUSTER_ID=MkU3OEVBNTcwNTJENDM2Qk \
+  -e KAFKA_NODE_ID=1 \
+  -e KAFKA_PROCESS_ROLES=broker,controller \
+  -e KAFKA_LISTENERS=PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093 \
+  -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:9092 \
+  -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+  -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
+  -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
+  -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+  -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+  -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
+  -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
+  docker.io/apache/kafka:3.9.1
+
+KAFKA_BROKERS=localhost:9092 go test -count=1 -timeout 120s -run '^TestConsumerGroupRebalanceReplayAndResume$' .
+podman stop go-autumn-kafka-test
+```
+
+The test creates a temporary topic and consumer group, verifies that a second member causes the failed uncommitted record to be replayed, then restarts the group and verifies that the committed offset resumes at the next record. It is also run against Kafka in CI and is skipped by default when `KAFKA_BROKERS` is unset.
+
 Whenever Kafka has no committed offset for a partition, the consumer starts at the newest offset by default. This also applies after a session ends before any offset for that partition has been committed; in that case, `newest` can skip uncommitted records, including a callback-failed message. Pass `kafka.WithInitialOffset(kafka.InitialOffsetOldest)` to replay retained messages instead (or set `"initialOffset": "oldest"` in the topic config); this can also replay earlier records.
 
 ### Options

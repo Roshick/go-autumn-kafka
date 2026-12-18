@@ -26,6 +26,9 @@ type Consumer[E any] struct {
 	client       sarama.ConsumerGroup
 	topicConfig  TopicConfig
 	groupHandler *groupHandler[E]
+	cancel       context.CancelFunc
+	done         chan struct{}
+	terminalErr  error
 }
 
 func CreateConsumer[E any](
@@ -38,9 +41,18 @@ func CreateConsumer[E any](
 		return nil, fmt.Errorf("failed to create consumer group client: consumer group is missing or empty")
 	}
 
-	configurator, err := buildClientConfigurator(topicConfig, append([]Option{WithInitialOffset(topicConfig.InitialOffset)}, opts...)...)
+	consumerOpts := opts
+	if topicConfig.InitialOffset != "" {
+		consumerOpts = append([]Option{WithInitialOffset(topicConfig.InitialOffset)}, opts...)
+	}
+	configurator, err := buildClientConfigurator(topicConfig, consumerOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create consumer group client: %s", err.Error())
+	}
+	if configurator.initialOffsetSet {
+		if err := validateInitialOffset(configurator.initialOffset); err != nil {
+			return nil, fmt.Errorf("failed to create consumer group client: %w", err)
+		}
 	}
 	clientConfig := configurator.config
 
@@ -49,31 +61,69 @@ func CreateConsumer[E any](
 		return nil, fmt.Errorf("failed to create consumer group client: %s", err.Error())
 	}
 
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	consumerCtx, cancel := context.WithCancel(ctx)
 	consumer := Consumer[E]{
 		client:      client,
 		topicConfig: topicConfig,
+		cancel:      cancel,
+		done:        make(chan struct{}),
 		groupHandler: &groupHandler[E]{
 			receiveCallback: receiveCallback,
 		},
 	}
 
-	go consumer.run(ctx)
+	go consumer.run(consumerCtx)
 	return &consumer, nil
 }
 
 func (c *Consumer[E]) Close(ctx context.Context) {
-	err := c.client.Close()
-	if err != nil {
-		aulogging.Logger.Ctx(ctx).Warn().WithErr(err).Print("failed to close kafka consumer")
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if c.cancel != nil {
+		c.cancel()
+	}
+	if err := c.Wait(ctx); err != nil && ctx.Err() == nil {
+		aulogging.Logger.Ctx(ctx).Warn().WithErr(err).Print("kafka consumer stopped with error")
+	}
+}
+
+// Wait blocks until the consumer loop and underlying Sarama group have
+// stopped, or ctx is canceled. It returns any terminal error from the loop
+// or from closing the Sarama group.
+func (c *Consumer[E]) Wait(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-c.done:
+		return c.terminalErr
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
 func (c *Consumer[E]) run(ctx context.Context) {
 	defer func() {
-		r := recover()
-		if err, ok := r.(error); ok {
+		if recovered := recover(); recovered != nil {
+			var err error
+			if panicErr, ok := recovered.(error); ok {
+				err = fmt.Errorf("panic in kafka consumer: %w", panicErr)
+			} else {
+				err = fmt.Errorf("panic in kafka consumer: %v", recovered)
+			}
+			c.terminalErr = errors.Join(c.terminalErr, err)
 			aulogging.Logger.Ctx(ctx).Error().WithErr(err).Print("caught panic in kafka consumer")
 		}
+		if err := c.client.Close(); err != nil {
+			err = fmt.Errorf("failed to close kafka consumer: %w", err)
+			c.terminalErr = errors.Join(c.terminalErr, err)
+			aulogging.Logger.Ctx(ctx).Warn().WithErr(err).Print("failed to close kafka consumer")
+		}
+		close(c.done)
 	}()
 
 	for {
@@ -85,6 +135,9 @@ func (c *Consumer[E]) run(ctx context.Context) {
 		// recreated to get the new claims
 		if err := c.client.Consume(ctx, []string{c.topicConfig.Topic}, c.groupHandler); err != nil {
 			if errors.Is(err, sarama.ErrClosedConsumerGroup) {
+				if ctx.Err() == nil {
+					c.terminalErr = errors.Join(c.terminalErr, err)
+				}
 				return
 			}
 			if ctx.Err() != nil {
