@@ -128,7 +128,7 @@ func main() {
 }
 ```
 
-Without callbacks, successful deliveries are logged at debug level and failures at error level. `Close(ctx)` flushes and drains delivery results while the context remains active; if it expires, shutdown continues in the background. From a delivery callback, call `Close` with the callback's `ctx` to initiate shutdown without waiting on the callback itself.
+Delivery callbacks run serially on one internal goroutine and should return promptly. If a callback blocks, Sarama's result and input queues can fill, causing later `Produce(ctx)` calls to wait for queue space or return when their context is canceled. A canceled enqueue does not undo messages already accepted by Sarama. Without callbacks, successful deliveries are logged at debug level and failures at error level. `Close(ctx)` flushes and drains delivery results while the context remains active; if it expires, shutdown continues in the background, but a blocked callback can prevent shutdown from completing until it returns. From a delivery callback, call `Close` with the callback's `ctx` to initiate shutdown without waiting on the callback itself.
 
 ### Consumer
 

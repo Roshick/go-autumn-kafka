@@ -71,8 +71,12 @@ func CreateAsyncProducer[V any](
 
 // Produce enqueues the marshalled event. It returns as soon as the message
 // has been handed to sarama's internal channel (or ctx is done), not when
-// the broker has acknowledged the write. Use the OnDeliverySuccess and
-// OnDeliveryError options to observe the actual delivery outcome.
+// the broker has acknowledged the write. It can block when Sarama's input
+// queue is full. Delivery callbacks run serially on one internal goroutine, so
+// a slow callback can fill result and input queues and apply backpressure to
+// subsequent Produce calls. Keep callbacks prompt; ctx bounds a blocked enqueue
+// but does not cancel a message already accepted by Sarama. Use the
+// OnDeliverySuccess and OnDeliveryError options to observe the actual outcome.
 func (p *AsyncProducer[V]) Produce(
 	ctx context.Context,
 	key *string,
@@ -150,7 +154,9 @@ func (p *AsyncProducer[V]) drainResults(ctx context.Context) {
 // callback goroutine and closes the producer. If ctx is canceled while the
 // producer is closing, closure continues in the background. When called from
 // a delivery callback with that callback's ctx, it initiates closure and
-// returns so the callback can finish and the results can be drained.
+// returns so the callback can finish and the results can be drained. A blocked
+// delivery callback prevents draining and can keep background shutdown from
+// completing until that callback returns.
 func (p *AsyncProducer[V]) Close(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
