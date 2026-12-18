@@ -19,11 +19,13 @@ type Option interface {
 }
 
 // clientConfigurator is the internal target of an Option: it owns the
-// sarama config plus the delivery callbacks of the async producer.
+// sarama config plus constructor-specific behavior such as consumer offsets,
+// tombstone handling, and async producer delivery callbacks.
 type clientConfigurator struct {
-	config           *sarama.Config
-	initialOffset    InitialOffset
-	initialOffsetSet bool
+	config            *sarama.Config
+	initialOffset     InitialOffset
+	initialOffsetSet  bool
+	deliverTombstones bool
 	// deliverySuccess and deliveryError may be nil; the async producer
 	// then logs delivery outcomes instead of invoking callbacks.
 	deliverySuccess func(ctx context.Context, info DeliveryResult)
@@ -136,6 +138,16 @@ func WithInitialOffset(offset InitialOffset) Option {
 		c.initialOffset = offset
 		c.initialOffsetSet = true
 		c.config.Consumer.Offsets.Initial = initialOffsetToSarama(offset)
+	})
+}
+
+// WithTombstones makes a consumer invoke its receive callback for Kafka
+// tombstones, passing the record key and a nil event. Callback errors retry
+// the tombstone in order like other messages. By default, tombstones are
+// marked as processed without invoking the callback.
+func WithTombstones() Option {
+	return optionFunc(func(c *clientConfigurator) {
+		c.deliverTombstones = true
 	})
 }
 

@@ -552,7 +552,7 @@ func TestConsumeClaimStopsRetryingCallbackWhenSessionIsCanceled(t *testing.T) {
 	}
 }
 
-func TestConsumeClaimSkipsMessagesWithoutValue(t *testing.T) {
+func TestConsumeClaimMarksTombstonesWithoutDeliveryOption(t *testing.T) {
 	session := newFakeConsumerGroupSession()
 	claim := newFakeConsumerGroupClaim()
 
@@ -567,8 +567,8 @@ func TestConsumeClaimSkipsMessagesWithoutValue(t *testing.T) {
 	if err := handler.ConsumeClaim(session, claim); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if session.markCount() != 0 {
-		t.Errorf("expected a tombstone to be left unmarked, marked %d times", session.markCount())
+	if session.markCount() != 1 {
+		t.Errorf("expected a tombstone to be marked without invoking the callback, marked %d times", session.markCount())
 	}
 }
 
@@ -627,6 +627,115 @@ func TestConsumeClaimProcessesMultipleMessagesInOrder(t *testing.T) {
 	}
 	if session.markCount() != 3 {
 		t.Errorf("expected 3 marks, got %d", session.markCount())
+	}
+}
+
+func TestConsumeClaimMarksTombstoneWithoutInvokingCallback(t *testing.T) {
+	session := newFakeConsumerGroupSession()
+	claim := newFakeConsumerGroupClaim()
+	tombstone := &sarama.ConsumerMessage{
+		Topic:     claim.topic,
+		Partition: claim.partition,
+		Offset:    0,
+		Key:       []byte("deleted-key"),
+		Value:     nil,
+	}
+	jsonNull := &sarama.ConsumerMessage{
+		Topic:     claim.topic,
+		Partition: claim.partition,
+		Offset:    1,
+		Value:     []byte("null"),
+	}
+	following := &sarama.ConsumerMessage{
+		Topic:     claim.topic,
+		Partition: claim.partition,
+		Offset:    2,
+		Value:     []byte(`{"hello":"following"}`),
+	}
+	claim.messages <- tombstone
+	claim.messages <- jsonNull
+	claim.messages <- following
+	close(claim.messages)
+
+	var callbackEvents []string
+	handler := newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
+		if event == nil {
+			t.Errorf("unexpected callback event: %+v", event)
+			return nil
+		}
+		callbackEvents = append(callbackEvents, event.Hello)
+		return nil
+	})
+	if err := handler.ConsumeClaim(session, claim); err != nil {
+		t.Fatalf("consume claim: %v", err)
+	}
+	if len(callbackEvents) != 2 || callbackEvents[0] != "" || callbackEvents[1] != "following" {
+		t.Errorf("expected JSON null then following event callbacks, got %q", callbackEvents)
+	}
+	if session.markCount() != 3 {
+		t.Fatalf("expected the tombstone, JSON null, and following event to be marked, got %d marks", session.markCount())
+	}
+	if session.marked[0] != tombstone || session.marked[1] != jsonNull || session.marked[2] != following {
+		t.Errorf("expected tombstone, JSON null, then following message to be marked")
+	}
+}
+
+func TestConsumeClaimDeliversTombstonesAndRetriesInOrder(t *testing.T) {
+	session := newFakeConsumerGroupSession()
+	claim := newFakeConsumerGroupClaim()
+	tombstone := &sarama.ConsumerMessage{
+		Topic:     claim.topic,
+		Partition: claim.partition,
+		Offset:    4,
+		Key:       []byte("deleted-key"),
+		Value:     nil,
+	}
+	following := &sarama.ConsumerMessage{
+		Topic:     claim.topic,
+		Partition: claim.partition,
+		Offset:    5,
+		Value:     []byte(`{"hello":"following"}`),
+	}
+	claim.messages <- tombstone
+	claim.messages <- following
+	close(claim.messages)
+
+	var callbackOrder []string
+	tombstoneAttempts := 0
+	handler := newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
+		if event == nil {
+			callbackOrder = append(callbackOrder, "tombstone")
+			if key == nil || *key != "deleted-key" {
+				t.Errorf("expected tombstone key to be passed, got %v", key)
+			}
+			tombstoneAttempts++
+			if tombstoneAttempts == 1 {
+				return errors.New("temporary delete handler failure")
+			}
+			return nil
+		}
+		callbackOrder = append(callbackOrder, event.Hello)
+		return nil
+	})
+	handler.deliverTombstones = true
+	if err := handler.ConsumeClaim(session, claim); err != nil {
+		t.Fatalf("consume claim: %v", err)
+	}
+	wantOrder := []string{"tombstone", "tombstone", "following"}
+	if len(callbackOrder) != len(wantOrder) {
+		t.Fatalf("expected callback order %v, got %v", wantOrder, callbackOrder)
+	}
+	for i, want := range wantOrder {
+		if callbackOrder[i] != want {
+			t.Errorf("callback order = %v, want %v", callbackOrder, wantOrder)
+			break
+		}
+	}
+	if session.markCount() != 2 {
+		t.Fatalf("expected recovered tombstone and following event to be marked, got %d marks", session.markCount())
+	}
+	if session.marked[0] != tombstone || session.marked[1] != following {
+		t.Errorf("expected tombstone then following message to be marked, got offsets %d and %d", session.marked[0].Offset, session.marked[1].Offset)
 	}
 }
 
