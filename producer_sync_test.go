@@ -51,6 +51,18 @@ type contextSyncProducer struct {
 	sendContextFn func(context.Context, *sarama.ProducerMessage) (int32, int64, error)
 }
 
+type blockingContextSyncProducer struct {
+	*fakeSyncProducer
+	started chan struct{}
+	release chan struct{}
+}
+
+func (p *blockingContextSyncProducer) SendMessageContext(context.Context, *sarama.ProducerMessage) (int32, int64, error) {
+	close(p.started)
+	<-p.release
+	return 0, 0, nil
+}
+
 type blockingProducerInterceptor struct {
 	started chan struct{}
 	release chan struct{}
@@ -359,5 +371,53 @@ func TestSyncProducerCloseIsBoundedAndIdempotent(t *testing.T) {
 func TestSyncProducerCloseLogsError(t *testing.T) {
 	producer := &SyncProducer[syncTestPayload]{client: &fakeSyncProducer{closeErr: errors.New("close failed")}, topic: "test-topic"}
 	// Close only logs the error; it must not panic or return anything.
+	producer.Close(context.Background())
+}
+
+func TestSyncCloseWaitsForActiveSendAndRejectsLateProduce(t *testing.T) {
+	closeStarted := make(chan struct{})
+	client := &blockingContextSyncProducer{
+		fakeSyncProducer: &fakeSyncProducer{closeFn: func() error {
+			close(closeStarted)
+			return nil
+		}},
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	producer := &SyncProducer[syncTestPayload]{client: client, topic: "test-topic"}
+	produceResult := make(chan error, 1)
+	go func() {
+		produceResult <- producer.Produce(context.Background(), nil, &syncTestPayload{Hello: "in flight"})
+	}()
+	select {
+	case <-client.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("send did not start")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	producer.Close(ctx)
+	if ctx.Err() == nil {
+		t.Fatal("expected Close to respect its context while the send is active")
+	}
+	select {
+	case <-closeStarted:
+		t.Fatal("Sarama producer closed before the active send completed")
+	default:
+	}
+	if err := producer.Produce(context.Background(), nil, &syncTestPayload{Hello: "late"}); !errors.Is(err, ErrProducerClosed) {
+		t.Fatalf("expected late produce to be rejected, got %v", err)
+	}
+
+	close(client.release)
+	if err := <-produceResult; err != nil {
+		t.Fatalf("unexpected active send error: %v", err)
+	}
+	select {
+	case <-closeStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Sarama producer did not close after the active send completed")
+	}
 	producer.Close(context.Background())
 }

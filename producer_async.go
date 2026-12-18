@@ -30,7 +30,8 @@ type AsyncProducer[V any] struct {
 	deliverySuccess func(ctx context.Context, info DeliveryResult)
 	deliveryError   func(ctx context.Context, err error)
 
-	drainWG sync.WaitGroup
+	lifecycle producerLifecycle
+	drainWG   sync.WaitGroup
 
 	closeOnce sync.Once
 	closeDone chan struct{}
@@ -43,18 +44,11 @@ func CreateAsyncProducer[V any](
 	topicConfig TopicConfig,
 	opts ...Option,
 ) (*AsyncProducer[V], error) {
-	clientConfig, err := buildClientConfig(topicConfig)
+	configurator, err := buildClientConfigurator(topicConfig, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create async producer client: %s", err.Error())
 	}
-	configurator := &clientConfigurator{config: clientConfig}
-	for _, opt := range opts {
-		if opt == nil {
-			continue
-		}
-		opt.apply(configurator)
-	}
-	clientConfig = configurator.config
+	clientConfig := configurator.config
 	clientConfig.Producer.Return.Errors = true
 	clientConfig.Producer.Return.Successes = true
 
@@ -88,12 +82,19 @@ func (p *AsyncProducer[V]) Produce(
 	if err != nil {
 		return err
 	}
+	closeSignal, acquired := p.lifecycle.acquire()
+	if !acquired {
+		return ErrProducerClosed
+	}
+	defer p.lifecycle.release()
 
 	select {
 	case p.client.Input() <- message:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-closeSignal:
+		return ErrProducerClosed
 	}
 }
 
@@ -154,9 +155,11 @@ func (p *AsyncProducer[V]) Close(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	p.lifecycle.beginClose()
 	p.closeOnce.Do(func() {
 		p.closeDone = make(chan struct{})
 		go func() {
+			p.lifecycle.wait()
 			p.client.AsyncClose()
 			p.drainWG.Wait()
 			close(p.closeDone)

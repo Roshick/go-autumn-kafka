@@ -177,7 +177,7 @@ func main() {
 
 The callback runs on an internal goroutine. Returning an error causes that same message to be retried, in partition order, after a short backoff; later messages in the partition are not processed until the callback succeeds or the consumer session is canceled. On cancellation, the failed message remains unmarked and Kafka can redeliver it in a later session. Messages that fail to unmarshal into the event type are logged, skipped, and marked as processed so a single malformed message cannot block the partition forever. This intentionally discards malformed records; route such records to a dead-letter topic before marking them if they must be retained.
 
-A brand-new consumer group starts at the newest offset by default; pass `kafka.WithInitialOffset(kafka.InitialOffsetOldest)` to replay the topic from the beginning (or set `"initialOffset": "oldest"` in the topic config).
+Whenever Kafka has no committed offset for a partition, the consumer starts at the newest offset by default. This also applies after a session ends before any offset for that partition has been committed; in that case, `newest` can skip uncommitted records, including a callback-failed message. Pass `kafka.WithInitialOffset(kafka.InitialOffsetOldest)` to replay retained messages instead (or set `"initialOffset": "oldest"` in the topic config); this can also replay earlier records.
 
 ### Options
 
@@ -188,7 +188,7 @@ All three constructors accept functional options:
 | `kafka.WithAzureEventHub(connectionString)` | TLS on, SASL/PLAIN auth with the connection string, aggressive keep-alive, no compression, 60s produce timeout, 1MB max message size — the preset Azure Event Hub expects. |
 | `kafka.WithTLS(config)` | Enables TLS using the supplied `*tls.Config`; pass `nil` to use system TLS defaults. Credentials do not enable TLS automatically, so use this for authenticated non-Event-Hubs clusters that require encryption. |
 | `kafka.WithCompression(kafka.CompressionGzip)` | Set the producer compression codec (`none`, `gzip`, `snappy`, `lz4`, `zstd`). |
-| `kafka.WithInitialOffset(kafka.InitialOffsetOldest)` | Consumer only: where a new consumer group starts when it has no committed offset (`oldest` replays the topic's retained messages, `newest` — the default — only delivers messages produced after the group first joins). Existing groups with committed offsets are unaffected. |
+| `kafka.WithInitialOffset(kafka.InitialOffsetOldest)` | Consumer only: where a partition starts whenever it has no committed offset (`oldest` replays retained messages; `newest` — the default — may skip records accumulated before the consumer joins or rejoins). Committed offsets take precedence. |
 | `kafka.OnDeliverySuccess(func(ctx, kafka.DeliveryResult))` | Async producer only: invoked for every broker-acked message. |
 | `kafka.OnDeliveryError(func(ctx, error))` | Async producer only: invoked for every failed delivery. |
 | `kafka.WithTuning(func(*sarama.Config))` | Escape hatch for raw sarama configuration. Use only if you accept sarama as a direct dependency of your module. |
@@ -231,7 +231,7 @@ KAFKA_TOPICS_CONFIG: |
   }
 ```
 
-It controls where a **new** consumer group starts consuming when it has no previously committed offset: `oldest` replays the topic's retained messages, `newest` only delivers messages produced after the group first joins. Groups that already have committed offsets resume where they left off, regardless of this setting. It can also be set per-consumer with the `kafka.WithInitialOffset` option, which overrides the value from the environment.
+It controls where a partition starts whenever Kafka has no committed offset for it: `oldest` replays the topic's retained messages, while `newest` starts at the current end and may skip records accumulated before the consumer joins or rejoins. This can happen when a session ends before an offset is committed. Partitions with committed offsets resume from those offsets regardless of this setting. It can also be set per-consumer with the `kafka.WithInitialOffset` option, which overrides the value from the environment.
 
 In your application, create a `kafka.Config`, parse it from the environment and look up topic configs by key:
 
@@ -322,7 +322,7 @@ KAFKA_TOPICS_CONFIG: |
   }
 ```
 
-For programmatic use, the same preset is available as the [`WithAzureEventHub(connectionString)`](#options) option.
+For programmatic use, the same preset is available as the [`WithAzureEventHub(connectionString)`](#options) option. When the broker address is auto-detected as Event Hubs, you can omit `password` and `passwordEnvVar` and pass the connection string through this option to any constructor.
 
 ## Migrating from 0.x
 

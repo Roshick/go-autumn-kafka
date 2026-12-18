@@ -47,6 +47,32 @@ type blockedInputProducer struct {
 
 func (b *blockedInputProducer) Input() chan<- *sarama.ProducerMessage { return b.input }
 
+type lifecycleTestAsyncProducer struct {
+	sarama.AsyncProducer
+	input          chan *sarama.ProducerMessage
+	inputRequested chan struct{}
+	successes      chan *sarama.ProducerMessage
+	failures       chan *sarama.ProducerError
+	closeStarted   chan struct{}
+}
+
+func (p *lifecycleTestAsyncProducer) Input() chan<- *sarama.ProducerMessage {
+	select {
+	case p.inputRequested <- struct{}{}:
+	default:
+	}
+	return p.input
+}
+
+func (p *lifecycleTestAsyncProducer) Successes() <-chan *sarama.ProducerMessage { return p.successes }
+func (p *lifecycleTestAsyncProducer) Errors() <-chan *sarama.ProducerError      { return p.failures }
+
+func (p *lifecycleTestAsyncProducer) AsyncClose() {
+	close(p.closeStarted)
+	close(p.successes)
+	close(p.failures)
+}
+
 type blockingCloseAsyncProducer struct {
 	sarama.AsyncProducer
 	closeStarted chan struct{}
@@ -342,5 +368,46 @@ func TestAsyncProduceReturnsOnCanceledContext(t *testing.T) {
 	err := producer.Produce(ctx, nil, &asyncTestPayload{Hello: "world"})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestAsyncCloseUnblocksEnqueueAndRejectsLateProduce(t *testing.T) {
+	client := &lifecycleTestAsyncProducer{
+		input:          make(chan *sarama.ProducerMessage),
+		inputRequested: make(chan struct{}, 1),
+		successes:      make(chan *sarama.ProducerMessage),
+		failures:       make(chan *sarama.ProducerError),
+		closeStarted:   make(chan struct{}),
+	}
+	producer := &AsyncProducer[asyncTestPayload]{client: client, topic: "test-topic"}
+	producer.drainWG.Add(1)
+	go producer.drainResults(context.Background())
+
+	produceResult := make(chan error, 1)
+	go func() {
+		produceResult <- producer.Produce(context.Background(), nil, &asyncTestPayload{Hello: "blocked"})
+	}()
+	select {
+	case <-client.inputRequested:
+	case <-time.After(5 * time.Second):
+		t.Fatal("produce did not reach the blocked input")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	producer.Close(ctx)
+	if ctx.Err() != nil {
+		t.Fatalf("producer did not close: %v", ctx.Err())
+	}
+	if err := <-produceResult; !errors.Is(err, ErrProducerClosed) {
+		t.Fatalf("expected blocked produce to stop during close, got %v", err)
+	}
+	if err := producer.Produce(context.Background(), nil, &asyncTestPayload{Hello: "late"}); !errors.Is(err, ErrProducerClosed) {
+		t.Fatalf("expected late produce to be rejected, got %v", err)
+	}
+	select {
+	case <-client.closeStarted:
+	default:
+		t.Fatal("expected Sarama shutdown to start")
 	}
 }

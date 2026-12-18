@@ -15,25 +15,74 @@ type SyncProducer[V any] struct {
 	client sarama.SyncProducer
 	topic  string
 
+	lifecycle producerLifecycle
+
 	closeOnce sync.Once
 	closeDone chan struct{}
 	closeErr  error
+}
+
+type producerLifecycle struct {
+	mu          sync.Mutex
+	closing     bool
+	closeSignal chan struct{}
+	active      sync.WaitGroup
+}
+
+func (l *producerLifecycle) signalLocked() chan struct{} {
+	if l.closeSignal == nil {
+		l.closeSignal = make(chan struct{})
+	}
+	return l.closeSignal
+}
+
+func (l *producerLifecycle) acquire() (<-chan struct{}, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	signal := l.signalLocked()
+	if l.closing {
+		return signal, false
+	}
+	l.active.Add(1)
+	return signal, true
+}
+
+func (l *producerLifecycle) release() {
+	l.active.Done()
+}
+
+func (l *producerLifecycle) beginClose() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if !l.closing {
+		l.closing = true
+		close(l.signalLocked())
+	}
+}
+
+func (l *producerLifecycle) wait() {
+	l.active.Wait()
 }
 
 // ErrDeliveryOutcomeUnknown indicates that a sync produce call was canceled
 // after Sarama submitted the message, so it may still be delivered.
 var ErrDeliveryOutcomeUnknown = errors.New("kafka message delivery outcome is unknown")
 
+// ErrProducerClosed indicates that Produce was called after shutdown began.
+var ErrProducerClosed = errors.New("kafka producer is closed")
+
 func CreateSyncProducer[V any](
 	ctx context.Context,
 	topicConfig TopicConfig,
 	opts ...Option,
 ) (*SyncProducer[V], error) {
-	clientConfig, err := buildClientConfig(topicConfig)
+	configurator, err := buildClientConfigurator(topicConfig, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create sync producer client: %s", err.Error())
 	}
-	clientConfig = applyOptions(clientConfig, opts...)
+	clientConfig := configurator.config
 	clientConfig.Producer.Return.Successes = true
 
 	client, err := sarama.NewSyncProducer(topicConfig.Brokers, clientConfig)
@@ -59,10 +108,15 @@ func (p *SyncProducer[V]) Produce(
 	if err != nil {
 		return err
 	}
+	_, acquired := p.lifecycle.acquire()
+	if !acquired {
+		return ErrProducerClosed
+	}
 
 	if contextProducer, ok := p.client.(interface {
 		SendMessageContext(context.Context, *sarama.ProducerMessage) (int32, int64, error)
 	}); ok {
+		defer p.lifecycle.release()
 		_, _, err = contextProducer.SendMessageContext(ctx, message)
 		if err != nil && ctx.Err() != nil && !errors.Is(err, sarama.ErrMessageNotSubmitted) {
 			return fmt.Errorf("%w: %w", ErrDeliveryOutcomeUnknown, err)
@@ -73,6 +127,7 @@ func (p *SyncProducer[V]) Produce(
 	type sendResult struct{ err error }
 	results := make(chan sendResult, 1)
 	go func() {
+		defer p.lifecycle.release()
 		_, _, sendErr := p.client.SendMessage(message)
 		results <- sendResult{err: sendErr}
 	}()
@@ -108,9 +163,11 @@ func (p *SyncProducer[V]) Close(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	p.lifecycle.beginClose()
 	p.closeOnce.Do(func() {
 		p.closeDone = make(chan struct{})
 		go func() {
+			p.lifecycle.wait()
 			p.closeErr = p.client.Close()
 			close(p.closeDone)
 		}()
