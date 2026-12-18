@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -13,14 +14,16 @@ import (
 )
 
 const (
-	callbackRetryBackoff = 100 * time.Millisecond
-	consumeRetryBackoff  = time.Second
+	callbackRetryInitialBackoff = 100 * time.Millisecond
+	callbackRetryMaxBackoff     = 5 * time.Second
+	consumeRetryBackoff         = time.Second
 )
 
 // ReceiveCallback is invoked for every successfully unmarshalled event
 // consumed from the topic. Returning an error causes the same message to be
 // retried, in order, until it succeeds or the consumer session is canceled;
-// the error is logged.
+// the first error is logged and subsequent retries use capped exponential
+// backoff.
 type ReceiveCallback[E any] func(ctx context.Context, key *string, event *E, timestamp time.Time) error
 
 type Consumer[E any] struct {
@@ -31,6 +34,15 @@ type Consumer[E any] struct {
 	done         chan struct{}
 	errMu        sync.Mutex
 	terminalErr  error
+	stalls       *stalledPartitionTracker
+}
+
+// StalledPartition describes a partition whose current message callback is
+// failing. Since is the time of the first failed callback attempt.
+type StalledPartition struct {
+	Topic     string
+	Partition int32
+	Since     time.Time
 }
 
 func CreateConsumer[E any](
@@ -72,10 +84,12 @@ func CreateConsumer[E any](
 		topicConfig: topicConfig,
 		cancel:      cancel,
 		done:        make(chan struct{}),
+		stalls:      newStalledPartitionTracker(nil),
 	}
 	consumer.groupHandler = &groupHandler[E]{
 		receiveCallback: receiveCallback,
 		onCallbackPanic: consumer.handleCallbackPanic,
+		stalls:          consumer.stalls,
 	}
 
 	go consumer.run(consumerCtx)
@@ -113,6 +127,18 @@ func (c *Consumer[E]) Wait(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// StalledPartitions returns a snapshot of partitions whose current message
+// callback has been failing for at least minDuration. The snapshot contains
+// only topic, partition, and first-failure time; it does not include message
+// keys or payloads. A partition disappears after the callback succeeds or its
+// claim ends, including when a rebalance revokes it.
+func (c *Consumer[E]) StalledPartitions(minDuration time.Duration) []StalledPartition {
+	if c.stalls == nil {
+		return nil
+	}
+	return c.stalls.snapshot(minDuration)
 }
 
 func (c *Consumer[E]) recordTerminalError(err error) {
@@ -193,9 +219,108 @@ func waitForRetry(ctx context.Context, backoff time.Duration) bool {
 	}
 }
 
+func nextCallbackRetryBackoff(current time.Duration) time.Duration {
+	if current >= callbackRetryMaxBackoff/2 {
+		return callbackRetryMaxBackoff
+	}
+	return current * 2
+}
+
+type stalledPartitionKey struct {
+	topic     string
+	partition int32
+}
+
+type claimIdentity struct{ _ byte }
+
+type partitionStall struct {
+	owner *claimIdentity
+	since time.Time
+}
+
+type stalledPartitionTracker struct {
+	mu     sync.Mutex
+	now    func() time.Time
+	active map[stalledPartitionKey]partitionStall
+}
+
+func newStalledPartitionTracker(now func() time.Time) *stalledPartitionTracker {
+	if now == nil {
+		now = time.Now
+	}
+	return &stalledPartitionTracker{now: now, active: make(map[stalledPartitionKey]partitionStall)}
+}
+
+func (s *stalledPartitionTracker) start(owner *claimIdentity, topic string, partition int32) (time.Time, bool) {
+	if s == nil {
+		return time.Time{}, false
+	}
+	key := stalledPartitionKey{topic: topic, partition: partition}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if stall, ok := s.active[key]; ok && stall.owner == owner {
+		return stall.since, false
+	}
+	since := s.now()
+	s.active[key] = partitionStall{owner: owner, since: since}
+	return since, true
+}
+
+func (s *stalledPartitionTracker) clear(owner *claimIdentity, topic string, partition int32) {
+	if s == nil {
+		return
+	}
+	key := stalledPartitionKey{topic: topic, partition: partition}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if stall, ok := s.active[key]; ok && stall.owner == owner {
+		delete(s.active, key)
+	}
+}
+
+func (s *stalledPartitionTracker) clearClaim(owner *claimIdentity) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, stall := range s.active {
+		if stall.owner == owner {
+			delete(s.active, key)
+		}
+	}
+}
+
+func (s *stalledPartitionTracker) snapshot(minDuration time.Duration) []StalledPartition {
+	if s == nil {
+		return nil
+	}
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	partitions := make([]StalledPartition, 0, len(s.active))
+	for key, stall := range s.active {
+		if now.Sub(stall.since) >= minDuration {
+			partitions = append(partitions, StalledPartition{
+				Topic:     key.topic,
+				Partition: key.partition,
+				Since:     stall.since,
+			})
+		}
+	}
+	sort.Slice(partitions, func(i, j int) bool {
+		if partitions[i].Topic != partitions[j].Topic {
+			return partitions[i].Topic < partitions[j].Topic
+		}
+		return partitions[i].Partition < partitions[j].Partition
+	})
+	return partitions
+}
+
 type groupHandler[E any] struct {
 	receiveCallback ReceiveCallback[E]
 	onCallbackPanic func(error)
+	stalls          *stalledPartitionTracker
 }
 
 func (h *groupHandler[E]) invokeCallback(ctx context.Context, key *string, event *E, timestamp time.Time) (err error) {
@@ -208,6 +333,42 @@ func (h *groupHandler[E]) invokeCallback(ctx context.Context, key *string, event
 		}
 	}()
 	return h.receiveCallback(ctx, key, event, timestamp)
+}
+
+func (h *groupHandler[E]) processMessage(
+	session sarama.ConsumerGroupSession,
+	claim sarama.ConsumerGroupClaim,
+	owner *claimIdentity,
+	message *sarama.ConsumerMessage,
+	key *string,
+	event *E,
+	timestamp time.Time,
+) bool {
+	backoff := callbackRetryInitialBackoff
+	warned := false
+	for {
+		err := h.invokeCallback(session.Context(), key, event, timestamp)
+		if err == nil {
+			h.stalls.clear(owner, claim.Topic(), claim.Partition())
+			session.MarkMessage(message, "")
+			return true
+		}
+
+		firstFailure := !warned
+		if h.stalls != nil {
+			_, firstFailure = h.stalls.start(owner, claim.Topic(), claim.Partition())
+		}
+		if firstFailure {
+			aulogging.Logger.Ctx(session.Context()).Warn().WithErr(err).
+				Printf("failed to perform callback on event timestamp = %v, topic = %s, partition = %d, offset = %d",
+					timestamp, message.Topic, claim.Partition(), message.Offset)
+		}
+		warned = true
+		if !waitForRetry(session.Context(), backoff) {
+			return false
+		}
+		backoff = nextCallbackRetryBackoff(backoff)
+	}
 }
 
 // Setup is run at the beginning of a new session, before ConsumeClaim
@@ -227,6 +388,8 @@ func (h *groupHandler[E]) ConsumeClaim(
 	session sarama.ConsumerGroupSession,
 	claim sarama.ConsumerGroupClaim,
 ) error {
+	owner := &claimIdentity{}
+	defer h.stalls.clearClaim(owner)
 	// NOTE:
 	// Do not move the code below to a goroutine.
 	// The `ConsumeClaim` itself is called within a goroutine, see:
@@ -264,18 +427,8 @@ func (h *groupHandler[E]) ConsumeClaim(
 				session.MarkMessage(message, "")
 				continue
 			}
-			for {
-				err := h.invokeCallback(session.Context(), key, event, timestamp)
-				if err == nil {
-					session.MarkMessage(message, "")
-					break
-				}
-				aulogging.Logger.Ctx(session.Context()).Warn().WithErr(err).
-					Printf("failed to perform callback on event timestamp = %v, topic = %s, partition = %d, offset = %d",
-						timestamp, message.Topic, claim.Partition(), message.Offset)
-				if !waitForRetry(session.Context(), callbackRetryBackoff) {
-					return nil
-				}
+			if !h.processMessage(session, claim, owner, message, key, event, timestamp) {
+				return nil
 			}
 		// Should return when `session.Context()` is done.
 		// If not, will raise `ErrRebalanceInProgress` or `read tcp <ip>:<port>: i/o timeout` when kafka rebalance. see:

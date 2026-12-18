@@ -59,8 +59,9 @@ func (f *fakeConsumerGroupSession) markCount() int {
 
 // fakeConsumerGroupClaim feeds messages to the group handler.
 type fakeConsumerGroupClaim struct {
-	messages chan *sarama.ConsumerMessage
-	topic    string
+	messages  chan *sarama.ConsumerMessage
+	topic     string
+	partition int32
 }
 
 func newFakeConsumerGroupClaim() *fakeConsumerGroupClaim {
@@ -71,7 +72,7 @@ func newFakeConsumerGroupClaim() *fakeConsumerGroupClaim {
 }
 
 func (f *fakeConsumerGroupClaim) Topic() string              { return f.topic }
-func (f *fakeConsumerGroupClaim) Partition() int32           { return 0 }
+func (f *fakeConsumerGroupClaim) Partition() int32           { return f.partition }
 func (f *fakeConsumerGroupClaim) InitialOffset() int64       { return 0 }
 func (f *fakeConsumerGroupClaim) HighWaterMarkOffset() int64 { return 0 }
 func (f *fakeConsumerGroupClaim) Messages() <-chan *sarama.ConsumerMessage {
@@ -288,6 +289,212 @@ func TestConsumeClaimRetriesFailedCallbackBeforeNextMessage(t *testing.T) {
 	}
 	if session.markCount() != 2 {
 		t.Errorf("expected both successful messages to be marked, marked %d times", session.markCount())
+	}
+}
+
+func TestCallbackRetryBackoffDoublesToCap(t *testing.T) {
+	backoff := callbackRetryInitialBackoff
+	want := []time.Duration{
+		200 * time.Millisecond,
+		400 * time.Millisecond,
+		800 * time.Millisecond,
+		1600 * time.Millisecond,
+		3200 * time.Millisecond,
+		callbackRetryMaxBackoff,
+		callbackRetryMaxBackoff,
+	}
+	for i, expected := range want {
+		backoff = nextCallbackRetryBackoff(backoff)
+		if backoff != expected {
+			t.Errorf("retry %d: expected backoff %s, got %s", i+1, expected, backoff)
+		}
+	}
+}
+
+func TestStalledPartitionSnapshotFiltersByAgeAndSorts(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	tracker := newStalledPartitionTracker(func() time.Time { return now })
+	consumer := &Consumer[consumerTestPayload]{stalls: tracker}
+	olderClaim := &claimIdentity{}
+	newerClaim := &claimIdentity{}
+	tracker.start(olderClaim, "z-topic", 2)
+	olderSince := now
+
+	now = now.Add(4 * time.Second)
+	tracker.start(newerClaim, "a-topic", 1)
+	newerSince := now
+	now = now.Add(2 * time.Second)
+
+	filtered := consumer.StalledPartitions(5 * time.Second)
+	if len(filtered) != 1 || filtered[0].Topic != "z-topic" || filtered[0].Partition != 2 || !filtered[0].Since.Equal(olderSince) {
+		t.Fatalf("expected only the older stall, got %+v", filtered)
+	}
+
+	all := consumer.StalledPartitions(0)
+	if len(all) != 2 {
+		t.Fatalf("expected both stalls, got %+v", all)
+	}
+	if all[0].Topic != "a-topic" || all[0].Partition != 1 || !all[0].Since.Equal(newerSince) {
+		t.Errorf("expected snapshots sorted by topic and partition, got %+v", all)
+	}
+	if all[1].Topic != "z-topic" || all[1].Partition != 2 || !all[1].Since.Equal(olderSince) {
+		t.Errorf("expected older stall second, got %+v", all)
+	}
+}
+
+func TestOldClaimCannotClearNewClaimStall(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	tracker := newStalledPartitionTracker(func() time.Time { return now })
+	consumer := &Consumer[consumerTestPayload]{stalls: tracker}
+	oldClaim := &claimIdentity{}
+	newClaim := &claimIdentity{}
+	tracker.start(oldClaim, "test-topic", 3)
+
+	now = now.Add(time.Second)
+	newSince, _ := tracker.start(newClaim, "test-topic", 3)
+	tracker.clearClaim(oldClaim)
+
+	stalled := consumer.StalledPartitions(0)
+	if len(stalled) != 1 || stalled[0].Topic != "test-topic" || stalled[0].Partition != 3 || !stalled[0].Since.Equal(newSince) {
+		t.Fatalf("expected old claim cleanup to preserve the new claim stall, got %+v", stalled)
+	}
+}
+
+func TestStalledPartitionClearsAfterCallbackRecovery(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	tracker := newStalledPartitionTracker(func() time.Time { return now })
+	consumer := &Consumer[consumerTestPayload]{stalls: tracker}
+	session := newFakeConsumerGroupSession()
+	claim := newFakeConsumerGroupClaim()
+	claim.messages <- &sarama.ConsumerMessage{Topic: claim.topic, Value: []byte(`{"hello":"recover"}`)}
+	close(claim.messages)
+	retryEntered := make(chan struct{})
+	releaseRetry := make(chan struct{})
+	attempts := 0
+	handler := &groupHandler[consumerTestPayload]{
+		stalls: tracker,
+		receiveCallback: func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
+			attempts++
+			if attempts == 1 {
+				return errors.New("temporary failure")
+			}
+			close(retryEntered)
+			<-releaseRetry
+			return nil
+		},
+	}
+	claimDone := make(chan error, 1)
+	go func() { claimDone <- handler.ConsumeClaim(session, claim) }()
+
+	select {
+	case <-retryEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("callback was not retried")
+	}
+	stalled := consumer.StalledPartitions(0)
+	if len(stalled) != 1 || stalled[0].Topic != claim.topic || stalled[0].Partition != claim.partition || !stalled[0].Since.Equal(now) {
+		t.Fatalf("expected the recovered partition to be visible with its first-failure time, got %+v", stalled)
+	}
+	now = now.Add(3 * time.Second)
+	if got := consumer.StalledPartitions(3 * time.Second); len(got) != 1 {
+		t.Errorf("expected the stall at its age threshold, got %+v", got)
+	}
+
+	close(releaseRetry)
+	select {
+	case err := <-claimDone:
+		if err != nil {
+			t.Fatalf("consume claim: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("claim did not finish after callback recovery")
+	}
+	if got := consumer.StalledPartitions(0); len(got) != 0 {
+		t.Errorf("expected recovery to clear the stall, got %+v", got)
+	}
+	if session.markCount() != 1 {
+		t.Errorf("expected recovered message to be marked, got %d marks", session.markCount())
+	}
+}
+
+func TestStalledPartitionDoesNotBlockOthersAndClearsOnCancellation(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	tracker := newStalledPartitionTracker(func() time.Time { return now })
+	consumer := &Consumer[consumerTestPayload]{stalls: tracker}
+	stallSession := newFakeConsumerGroupSession()
+	stallClaim := newFakeConsumerGroupClaim()
+	stallClaim.partition = 0
+	stallClaim.messages <- &sarama.ConsumerMessage{Topic: stallClaim.topic, Partition: stallClaim.partition, Value: []byte(`{"hello":"stalled"}`)}
+	firstFailure := make(chan struct{}, 1)
+	healthyEvents := make(chan string, 2)
+	handler := &groupHandler[consumerTestPayload]{
+		stalls: tracker,
+		receiveCallback: func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
+			if event.Hello == "stalled" {
+				select {
+				case firstFailure <- struct{}{}:
+				default:
+				}
+				return errors.New("partition remains unavailable")
+			}
+			healthyEvents <- event.Hello
+			return nil
+		},
+	}
+	stallDone := make(chan error, 1)
+	go func() { stallDone <- handler.ConsumeClaim(stallSession, stallClaim) }()
+	select {
+	case <-firstFailure:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stalled callback was not invoked")
+	}
+	deadline := time.After(5 * time.Second)
+	for len(consumer.StalledPartitions(0)) == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("failed callback did not become visible as a stall")
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	healthySession := newFakeConsumerGroupSession()
+	healthyClaim := newFakeConsumerGroupClaim()
+	healthyClaim.partition = 1
+	healthyClaim.messages <- &sarama.ConsumerMessage{Topic: healthyClaim.topic, Partition: healthyClaim.partition, Value: []byte(`{"hello":"healthy-1"}`)}
+	healthyClaim.messages <- &sarama.ConsumerMessage{Topic: healthyClaim.topic, Partition: healthyClaim.partition, Value: []byte(`{"hello":"healthy-2"}`)}
+	close(healthyClaim.messages)
+	healthyDone := make(chan error, 1)
+	go func() { healthyDone <- handler.ConsumeClaim(healthySession, healthyClaim) }()
+	select {
+	case err := <-healthyDone:
+		if err != nil {
+			t.Fatalf("healthy consume claim: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("healthy partition was blocked by the stalled partition")
+	}
+	if first, second := <-healthyEvents, <-healthyEvents; first != "healthy-1" || second != "healthy-2" {
+		t.Errorf("expected healthy partition messages in order, got %q then %q", first, second)
+	}
+	stalled := consumer.StalledPartitions(0)
+	if len(stalled) != 1 || stalled[0].Partition != stallClaim.partition {
+		t.Fatalf("expected only partition 0 to be stalled, got %+v", stalled)
+	}
+
+	stallSession.ctxCancel()
+	select {
+	case err := <-stallDone:
+		if err != nil {
+			t.Fatalf("stalled consume claim: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("stalled claim did not stop after cancellation")
+	}
+	if got := consumer.StalledPartitions(0); len(got) != 0 {
+		t.Errorf("expected cancellation to clear the stall, got %+v", got)
+	}
+	if stallSession.markCount() != 0 {
+		t.Errorf("expected the failed message to remain unmarked, got %d marks", stallSession.markCount())
 	}
 }
 
