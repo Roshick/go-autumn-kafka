@@ -204,3 +204,11 @@ func TestWithInitialOffsetRejectsInvalidValue(t *testing.T) {
 		t.Fatal("expected an error for an unsupported initial offset")
 	}
 }
+
+func TestWithTombstones(t *testing.T) {
+	configurator := &clientConfigurator{config: sarama.NewConfig()}
+	WithTombstones().apply(configurator)
+	if !configurator.deliverTombstones {
+		t.Fatal("expected tombstone delivery to be enabled")
+	}
+}

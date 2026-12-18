@@ -22,6 +22,7 @@ Inspired by the go-autumn framework, go-autumn-kafka offers a lightweight Kafka 
   - [Options](#options)
 - [Configuration](#configuration)
 - [Authentication](#authentication)
+- [Future improvements](#future-improvements)
 - [Migrating from 0.x](#migrating-from-0x)
 - [Contributing](#contributing)
 - [License](#license)
@@ -177,11 +178,13 @@ func main() {
 
 The callback runs on an internal goroutine. Returning an error causes that same message to be retried, in partition order, with a backoff that starts at 100 ms and doubles up to 5 seconds; later messages in the partition are not processed until the callback succeeds or the consumer session is canceled. Only the first callback failure is logged. On cancellation, the failed message remains unmarked and Kafka can redeliver it in a later session. Messages that fail to unmarshal into the event type are logged, skipped, and marked as processed so a single malformed message cannot block the partition forever. This intentionally discards malformed records; route such records to a dead-letter topic before marking them if they must be retained.
 
+Kafka tombstones (records with a null value, commonly used to delete keys from compacted topics) are marked as processed by default and do not invoke the callback. Use `kafka.WithTombstones()` to receive them through the same callback with the record key and a `nil` event; callback errors retry the tombstone in partition order before the offset is marked. A non-null Kafka value containing JSON `null` is not a tombstone and continues through the normal JSON decoding path.
+
 Poll `consumer.StalledPartitions(minDuration)` to get a snapshot of topic/partition pairs whose current callback has been failing for at least the supplied duration. Each entry includes the time of its first callback failure, but never includes the message key or payload; applications can export the snapshot as metrics or use it for alerting. A partition disappears when its callback succeeds or its claim ends. In particular, a rebalance can revoke a stalled claim before recovery, clearing the local signal even though the failed message was not marked; whether Kafka redelivers it depends on committed offsets and the configured initial-offset behavior below.
 
 `Stop()` requests shutdown without waiting and is safe to call from a receive callback. Do not call `Close(ctx)` or `Wait(ctx)` from a callback: both wait for the callback's consume loop to unwind. Call `Close(ctx)` from the owning goroutine to stop and wait; if its context expires, shutdown continues in the background, and `Wait(ctx)` can be used later to observe completion and terminal errors. Transient consume errors continue to be retried, and callbacks should return when their context is canceled so shutdown can complete promptly. A callback panic is recovered, stops the consumer, and is reported by `Wait`; the panicking message remains unmarked for possible redelivery.
 
-To run the rebalance and offset-resume integration test locally, start a single-node Kafka broker with Podman (replace `podman` with `docker` if preferred):
+To run the Kafka integration tests locally, start a single-node Kafka broker with Podman (replace `podman` with `docker` if preferred):
 
 ```sh
 podman run --detach --rm --name go-autumn-kafka-test -p 9092:9092 \
@@ -199,11 +202,11 @@ podman run --detach --rm --name go-autumn-kafka-test -p 9092:9092 \
   -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
   docker.io/apache/kafka:3.9.1
 
-KAFKA_BROKERS=localhost:9092 go test -count=1 -timeout 120s -run '^TestConsumerGroupRebalanceReplayAndResume$' .
+KAFKA_BROKERS=localhost:9092 go test -count=1 -timeout 120s -run '^TestConsumer(GroupRebalanceReplayAndResume|CommitsTrailingTombstoneOnCompactedTopic)$' .
 podman stop go-autumn-kafka-test
 ```
 
-The test creates a temporary topic and consumer group, verifies that a second member causes the failed uncommitted record to be replayed, then restarts the group and verifies that the committed offset resumes at the next record. It is also run against Kafka in CI and is skipped by default when `KAFKA_BROKERS` is unset.
+The integration tests create temporary topics and consumer groups. They verify replay after a rebalance and resume from a committed offset, and verify that a trailing tombstone on a compacted topic advances the committed offset. They run against Kafka in CI and are skipped by default when `KAFKA_BROKERS` is unset.
 
 Whenever Kafka has no committed offset for a partition, the consumer starts at the newest offset by default. This also applies after a session ends before any offset for that partition has been committed; in that case, `newest` can skip uncommitted records, including a callback-failed message. Pass `kafka.WithInitialOffset(kafka.InitialOffsetOldest)` to replay retained messages instead (or set `"initialOffset": "oldest"` in the topic config); this can also replay earlier records.
 
@@ -217,6 +220,7 @@ All three constructors accept functional options:
 | `kafka.WithTLS(config)` | Enables TLS using the supplied `*tls.Config`; pass `nil` to use system TLS defaults. Credentials do not enable TLS automatically, so use this for authenticated non-Event-Hubs clusters that require encryption. |
 | `kafka.WithCompression(kafka.CompressionGzip)` | Set the producer compression codec (`none`, `gzip`, `snappy`, `lz4`, `zstd`). |
 | `kafka.WithInitialOffset(kafka.InitialOffsetOldest)` | Consumer only: where a partition starts whenever it has no committed offset (`oldest` replays retained messages; `newest` — the default — may skip records accumulated before the consumer joins or rejoins). Committed offsets take precedence. |
+| `kafka.WithTombstones()` | Consumer only: deliver Kafka tombstones to the callback with the record key and a `nil` event; by default tombstones are marked without invoking the callback. |
 | `kafka.OnDeliverySuccess(func(ctx, kafka.DeliveryResult))` | Async producer only: invoked for every broker-acked message. |
 | `kafka.OnDeliveryError(func(ctx, error))` | Async producer only: invoked for every failed delivery. |
 | `kafka.WithTuning(func(*sarama.Config))` | Escape hatch for raw sarama configuration. Use only if you accept sarama as a direct dependency of your module. |
@@ -352,6 +356,18 @@ KAFKA_TOPICS_CONFIG: |
 
 For programmatic use, the same preset is available as the [`WithAzureEventHub(connectionString)`](#options) option. When the broker address is auto-detected as Event Hubs, you can omit `password` and `passwordEnvVar` and pass the connection string through this option to any constructor.
 
+The live smoke test `TestAzureEventHubsProduceConsume` uses the real library consumer and both producer constructors to verify synchronous produce/readback, asynchronous delivery acknowledgement, and asynchronous readback. It is skipped unless all of these are set: `EVENT_HUBS_BROKER` (for example `my-namespace.servicebus.windows.net:9093`), `EVENT_HUBS_TOPIC` (a dedicated test hub), `EVENT_HUBS_CONSUMER_GROUP`, and `EVENT_HUBS_CONNECTION_STRING`. Use a dedicated consumer group with no previously committed offsets (create a fresh one or reset it before running); the test uses `oldest` so it can start before assignment and filters its uniquely identified test records.
+
+```sh
+EVENT_HUBS_BROKER='my-namespace.servicebus.windows.net:9093' \
+EVENT_HUBS_TOPIC='go-autumn-kafka-test' \
+EVENT_HUBS_CONSUMER_GROUP='go-autumn-kafka-smoke' \
+EVENT_HUBS_CONNECTION_STRING="$EVENT_HUBS_CONNECTION_STRING" \
+go test -count=1 -timeout 180s -run '^TestAzureEventHubsProduceConsume$' .
+```
+
+The command requires the environment variable `EVENT_HUBS_CONNECTION_STRING` to already contain the secret; do not commit or paste the connection string into source control. The live test is not run in CI because it requires a real Azure namespace and credentials.
+
 ## Migrating from 0.x
 
 v1.0.0 is a breaking release. Changes from 0.x:
@@ -361,6 +377,11 @@ v1.0.0 is a breaking release. Changes from 0.x:
 - **Client tuning**: constructors no longer take a `*sarama.Config` preset. Pass options instead: `kafka.WithAzureEventHub(connectionString)` replaces `kafka.CreateAzureEventHubConfig()`, `kafka.WithCompression(...)` sets the codec, and `kafka.WithTuning(func(*sarama.Config))` is the raw escape hatch.
 - **Async deliveries**: `Successes()` and `Errors()` channels are gone. Register `kafka.OnDeliverySuccess` / `kafka.OnDeliveryError` callbacks instead; `Close(ctx)` waits for delivery outcomes until the context is canceled, after which shutdown continues in the background.
 - **Consumer callbacks**: the callback type is now the named `kafka.ReceiveCallback[E]`. Returning an error retries that message in partition order until success or session cancellation; messages that fail to unmarshal are skipped and marked instead of delivered as zero-value events.
+
+## Future improvements
+
+- **Dead-lettering:** provide an opt-in policy for malformed records and permanently failing callbacks, marking the source offset only after the dead-letter write succeeds.
+- **Async callback dispatch:** consider decoupling delivery callbacks from Sarama's result-draining goroutine only with a defined bounded-queue and backpressure contract; callbacks currently run serially and should return promptly.
 
 ## Contributing
 

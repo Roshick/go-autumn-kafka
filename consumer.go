@@ -20,8 +20,9 @@ const (
 )
 
 // ReceiveCallback is invoked for every successfully unmarshalled event
-// consumed from the topic. Returning an error causes the same message to be
-// retried, in order, until it succeeds or the consumer session is canceled;
+// consumed from the topic. With WithTombstones, it is also invoked for Kafka
+// tombstones with a nil event. Returning an error causes the same message to
+// be retried, in order, until it succeeds or the consumer session is canceled;
 // the first error is logged and subsequent retries use capped exponential
 // backoff.
 type ReceiveCallback[E any] func(ctx context.Context, key *string, event *E, timestamp time.Time) error
@@ -87,9 +88,10 @@ func CreateConsumer[E any](
 		stalls:      newStalledPartitionTracker(nil),
 	}
 	consumer.groupHandler = &groupHandler[E]{
-		receiveCallback: receiveCallback,
-		onCallbackPanic: consumer.handleCallbackPanic,
-		stalls:          consumer.stalls,
+		receiveCallback:   receiveCallback,
+		onCallbackPanic:   consumer.handleCallbackPanic,
+		stalls:            consumer.stalls,
+		deliverTombstones: configurator.deliverTombstones,
 	}
 
 	go consumer.run(consumerCtx)
@@ -318,9 +320,10 @@ func (s *stalledPartitionTracker) snapshot(minDuration time.Duration) []StalledP
 }
 
 type groupHandler[E any] struct {
-	receiveCallback ReceiveCallback[E]
-	onCallbackPanic func(error)
-	stalls          *stalledPartitionTracker
+	receiveCallback   ReceiveCallback[E]
+	onCallbackPanic   func(error)
+	stalls            *stalledPartitionTracker
+	deliverTombstones bool
 }
 
 func (h *groupHandler[E]) invokeCallback(ctx context.Context, key *string, event *E, timestamp time.Time) (err error) {
@@ -401,7 +404,11 @@ func (h *groupHandler[E]) ConsumeClaim(
 				aulogging.Logger.Ctx(session.Context()).Info().Print("message channel was closed")
 				return nil
 			}
-			if message.Value == nil {
+			if message.Value == nil && !h.deliverTombstones {
+				// Kafka tombstones represent keyed deletes. Even when the
+				// application does not opt in to observing them, mark them so a
+				// trailing tombstone does not replay forever after restart.
+				session.MarkMessage(message, "")
 				continue
 			}
 			timestamp := message.Timestamp.UTC()
@@ -410,22 +417,25 @@ func (h *groupHandler[E]) ConsumeClaim(
 				k := string(message.Key)
 				key = &k
 			}
-			event := new(E)
-			if err := json.Unmarshal(message.Value, event); err != nil {
-				// The event cannot be decoded into the expected type, so
-				// invoking the callback with a (possibly zero) event would
-				// only pass along garbage. Log and skip the message instead.
-				// The message is still marked as processed so a poison
-				// message does not block or loop on every rebalance.
-				// Do not log the raw key/value: they are attacker-
-				// controlled and may contain secrets, PII, or control
-				// characters (log injection). Topic, partition, offset
-				// and timestamp are enough to correlate.
-				aulogging.Logger.Ctx(session.Context()).Warn().WithErr(err).
-					Printf("skipping event that failed to unmarshal timestamp = %v, topic = %s, partition = %d, offset = %d",
-						timestamp, message.Topic, claim.Partition(), message.Offset)
-				session.MarkMessage(message, "")
-				continue
+			var event *E
+			if message.Value != nil {
+				event = new(E)
+				if err := json.Unmarshal(message.Value, event); err != nil {
+					// The event cannot be decoded into the expected type, so
+					// invoking the callback with a (possibly zero) event would
+					// only pass along garbage. Log and skip the message instead.
+					// The message is still marked as processed so a poison
+					// message does not block or loop on every rebalance.
+					// Do not log the raw key/value: they are attacker-
+					// controlled and may contain secrets, PII, or control
+					// characters (log injection). Topic, partition, offset
+					// and timestamp are enough to correlate.
+					aulogging.Logger.Ctx(session.Context()).Warn().WithErr(err).
+						Printf("skipping event that failed to unmarshal timestamp = %v, topic = %s, partition = %d, offset = %d",
+							timestamp, message.Topic, claim.Partition(), message.Offset)
+					session.MarkMessage(message, "")
+					continue
+				}
 			}
 			if !h.processMessage(session, claim, owner, message, key, event, timestamp) {
 				return nil
