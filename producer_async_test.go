@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/IBM/sarama"
@@ -216,6 +217,116 @@ func TestAsyncCloseWaitsForPendingResults(t *testing.T) {
 	if len(seen) != messages {
 		t.Errorf("expected %d delivery callbacks, got %d", messages, len(seen))
 	}
+}
+
+func TestAsyncProducerBackpressureRespectsContextsAndDrains(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config := sarama.NewConfig()
+		config.ChannelBufferSize = 1
+		config.Producer.Return.Successes = true
+		config.Producer.Return.Errors = true
+
+		client := mocks.NewAsyncProducer(t, config)
+		producer := &AsyncProducer[asyncTestPayload]{client: client, topic: "test-topic"}
+		producer.drainWG.Add(1)
+		go producer.drainResults(context.Background())
+
+		const acceptedMessages = 4
+		callbackStarted := make(chan struct{})
+		releaseCallback := make(chan struct{})
+		thirdMessageProcessed := make(chan struct{})
+		delivered := make(chan DeliveryResult, acceptedMessages)
+		t.Cleanup(func() {
+			select {
+			case <-releaseCallback:
+			default:
+				close(releaseCallback)
+			}
+			shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), time.Second)
+			defer cancelShutdown()
+			producer.Close(shutdownCtx)
+		})
+		producer.deliverySuccess = func(ctx context.Context, info DeliveryResult) {
+			delivered <- info
+			if info.Offset == 1 {
+				close(callbackStarted)
+				<-releaseCallback
+			}
+		}
+
+		for i := 0; i < acceptedMessages; i++ {
+			if i == 2 {
+				client.ExpectInputWithMessageCheckerFunctionAndSucceed(func(*sarama.ProducerMessage) error {
+					close(thirdMessageProcessed)
+					return nil
+				})
+			} else {
+				client.ExpectInputAndSucceed()
+			}
+		}
+
+		produce := func() error {
+			return producer.Produce(context.Background(), nil, &asyncTestPayload{Hello: "world"})
+		}
+		if err := produce(); err != nil {
+			t.Fatalf("first produce: %v", err)
+		}
+		<-callbackStarted
+		if err := produce(); err != nil {
+			t.Fatalf("second produce: %v", err)
+		}
+		if err := produce(); err != nil {
+			t.Fatalf("third produce: %v", err)
+		}
+		<-thirdMessageProcessed
+		if err := produce(); err != nil {
+			t.Fatalf("fourth produce: %v", err)
+		}
+
+		produceCtx, cancelProduce := context.WithTimeout(context.Background(), time.Second)
+		defer cancelProduce()
+		produceDone := make(chan error, 1)
+		go func() {
+			produceDone <- producer.Produce(produceCtx, nil, &asyncTestPayload{Hello: "blocked"})
+		}()
+		synctest.Wait()
+		synctest.Sleep(time.Second)
+		if err := <-produceDone; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("blocked Produce error = %v, want context deadline exceeded", err)
+		}
+
+		closeDone := make(chan struct{})
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelClose()
+		go func() {
+			producer.Close(closeCtx)
+			close(closeDone)
+		}()
+		synctest.Wait()
+		select {
+		case <-closeDone:
+			t.Fatal("Close returned before its deadline while the callback was blocked")
+		default:
+		}
+		synctest.Sleep(2 * time.Second)
+		select {
+		case <-closeDone:
+		default:
+			t.Fatal("Close did not return after its context deadline")
+		}
+
+		close(releaseCallback)
+		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), time.Second)
+		defer cancelShutdown()
+		select {
+		case <-producer.closeDone:
+		case <-shutdownCtx.Done():
+			t.Fatal("background shutdown did not finish after releasing the callback")
+		}
+		if got := len(delivered); got != acceptedMessages {
+			t.Fatalf("got %d delivery callbacks for %d accepted messages", got, acceptedMessages)
+		}
+	})
 }
 
 func TestAsyncClosePreservesCallbacksWithSaramaProducer(t *testing.T) {
