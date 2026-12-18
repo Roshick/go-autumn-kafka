@@ -100,6 +100,21 @@ type waitingConsumerGroup struct {
 	closedEarly    bool
 }
 
+type claimConsumerGroup struct {
+	*fakeConsumerGroup
+	claim   *fakeConsumerGroupClaim
+	session *fakeConsumerGroupSession
+}
+
+func (f *claimConsumerGroup) Consume(ctx context.Context, topics []string, handler sarama.ConsumerGroupHandler) error {
+	f.session = &fakeConsumerGroupSession{ctx: ctx}
+	claimDone := make(chan error, 1)
+	go func() {
+		claimDone <- handler.ConsumeClaim(f.session, f.claim)
+	}()
+	return <-claimDone
+}
+
 func (f *waitingConsumerGroup) Consume(ctx context.Context, topics []string, handler sarama.ConsumerGroupHandler) error {
 	close(f.started)
 	if f.waitForRelease {
@@ -698,5 +713,77 @@ func TestConsumerCloseHonorsContextAndWaitsCanBeRetried(t *testing.T) {
 	}
 	if !group.fakeConsumerGroup.isClosed() {
 		t.Error("expected the underlying consumer group to close after the consume loop unwound")
+	}
+}
+
+func TestConsumerStopFromCallbackDoesNotDeadlock(t *testing.T) {
+	claim := newFakeConsumerGroupClaim()
+	claim.messages <- &sarama.ConsumerMessage{Topic: claim.topic, Value: []byte(`{"hello":"stop"}`)}
+	group := &claimConsumerGroup{fakeConsumerGroup: &fakeConsumerGroup{}, claim: claim}
+	consumer := &Consumer[consumerTestPayload]{client: group, done: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	consumer.cancel = cancel
+	consumer.topicConfig.Topic = "test-topic"
+	consumer.groupHandler = &groupHandler[consumerTestPayload]{receiveCallback: func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
+		consumer.Stop()
+		return nil
+	}}
+	go consumer.run(ctx)
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer waitCancel()
+	if err := consumer.Wait(waitCtx); err != nil {
+		t.Fatalf("wait for callback-initiated stop: %v", err)
+	}
+	if got := group.session.markCount(); got != 1 {
+		t.Errorf("expected the successful callback's message to be marked, got %d marks", got)
+	}
+	if !group.fakeConsumerGroup.isClosed() {
+		t.Error("expected the underlying consumer group to close")
+	}
+}
+
+func TestConsumerCallbackPanicStopsAndReportsError(t *testing.T) {
+	for _, stopBeforePanic := range []bool{false, true} {
+		name := "panic initiates shutdown"
+		if stopBeforePanic {
+			name = "panic during shutdown"
+		}
+		t.Run(name, func(t *testing.T) {
+			claim := newFakeConsumerGroupClaim()
+			claim.messages <- &sarama.ConsumerMessage{Topic: claim.topic, Value: []byte(`{"hello":"panic"}`)}
+			claim.messages <- &sarama.ConsumerMessage{Topic: claim.topic, Value: []byte(`{"hello":"later"}`)}
+			group := &claimConsumerGroup{fakeConsumerGroup: &fakeConsumerGroup{}, claim: claim}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			consumer := &Consumer[consumerTestPayload]{client: group, cancel: cancel, done: make(chan struct{}), topicConfig: TopicConfig{Topic: claim.topic}}
+			callbackCalls := 0
+			consumer.groupHandler = &groupHandler[consumerTestPayload]{
+				receiveCallback: func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
+					callbackCalls++
+					if stopBeforePanic {
+						consumer.Stop()
+					}
+					panic("callback failure")
+				},
+				onCallbackPanic: consumer.handleCallbackPanic,
+			}
+			go consumer.run(ctx)
+
+			waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer waitCancel()
+			if err := consumer.Wait(waitCtx); err == nil || !strings.Contains(err.Error(), "panic in kafka receive callback") {
+				t.Fatalf("expected Wait to report callback panic, got %v", err)
+			}
+			if callbackCalls != 1 {
+				t.Errorf("expected processing to stop after the panic, got %d callback calls", callbackCalls)
+			}
+			if got := group.session.markCount(); got != 0 {
+				t.Errorf("expected the panicking and following messages to remain unmarked, got %d marks", got)
+			}
+			if !group.fakeConsumerGroup.isClosed() {
+				t.Error("expected the underlying consumer group to close after callback panic")
+			}
+		})
 	}
 }
