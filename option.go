@@ -2,6 +2,7 @@ package kafka
 
 import (
 	"context"
+	"crypto/tls"
 
 	"github.com/IBM/sarama"
 )
@@ -40,6 +41,20 @@ func (f optionFunc) apply(c *clientConfigurator) {
 func WithTuning(tune func(*sarama.Config)) Option {
 	return optionFunc(func(c *clientConfigurator) {
 		tune(c.config)
+	})
+}
+
+// WithTLS enables TLS for the Kafka connection. A nil config uses the TLS
+// defaults. Clone the provided config so Sarama cannot mutate caller-owned
+// configuration.
+func WithTLS(config *tls.Config) Option {
+	return optionFunc(func(c *clientConfigurator) {
+		c.config.Net.TLS.Enable = true
+		if config == nil {
+			c.config.Net.TLS.Config = &tls.Config{}
+			return
+		}
+		c.config.Net.TLS.Config = config.Clone()
 	})
 }
 

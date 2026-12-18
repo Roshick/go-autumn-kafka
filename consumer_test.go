@@ -206,30 +206,44 @@ func TestConsumeClaimPassesNilKeyWhenMessageHasNoKey(t *testing.T) {
 	}
 }
 
-func TestConsumeClaimDoesNotMarkWhenCallbackFails(t *testing.T) {
+func TestConsumeClaimRetriesFailedCallbackBeforeNextMessage(t *testing.T) {
 	session := newFakeConsumerGroupSession()
 	claim := newFakeConsumerGroupClaim()
 	errBoom := errors.New("handler failed")
+	var received []string
+	callCount := 0
 
 	handler := newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
-		return errBoom
+		received = append(received, event.Hello)
+		callCount++
+		if callCount == 1 {
+			return errBoom
+		}
+		return nil
 	})
 
 	claim.messages <- &sarama.ConsumerMessage{
 		Topic: "test-topic",
-		Value: []byte(`{"hello":"world"}`),
+		Value: []byte(`{"hello":"first"}`),
+	}
+	claim.messages <- &sarama.ConsumerMessage{
+		Topic: "test-topic",
+		Value: []byte(`{"hello":"second"}`),
 	}
 	close(claim.messages)
 
 	if err := handler.ConsumeClaim(session, claim); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if session.markCount() != 0 {
-		t.Errorf("expected the message not to be marked, marked %d times", session.markCount())
+	if callCount != 3 || len(received) != 3 || received[0] != "first" || received[1] != "first" || received[2] != "second" {
+		t.Errorf("expected the first message to be retried before the second, got calls=%d events=%v", callCount, received)
+	}
+	if session.markCount() != 2 {
+		t.Errorf("expected both successful messages to be marked, marked %d times", session.markCount())
 	}
 }
 
-func TestConsumeClaimMarksAndSkipsUnmarshalableMessage(t *testing.T) {
+func TestConsumeClaimMalformedMessageDoesNotBlockFollowingMessages(t *testing.T) {
 	session := newFakeConsumerGroupSession()
 	claim := newFakeConsumerGroupClaim()
 
@@ -244,16 +258,42 @@ func TestConsumeClaimMarksAndSkipsUnmarshalableMessage(t *testing.T) {
 		Topic: "test-topic",
 		Value: []byte(`"not an object"`),
 	}
+	claim.messages <- &sarama.ConsumerMessage{
+		Topic: "test-topic",
+		Value: []byte(`{"hello":"valid"}`),
+	}
 	close(claim.messages)
 
 	if err := handler.ConsumeClaim(session, claim); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if called {
-		t.Error("the callback must not be invoked for a message that fails to unmarshal")
+	if !called {
+		t.Error("the callback must be invoked for the valid message after the malformed message")
 	}
-	if session.markCount() != 1 {
-		t.Errorf("expected the poison message to be marked, marked %d times", session.markCount())
+	if session.markCount() != 2 {
+		t.Errorf("expected the malformed and valid messages to be marked, marked %d times", session.markCount())
+	}
+}
+
+func TestConsumeClaimStopsRetryingCallbackWhenSessionIsCanceled(t *testing.T) {
+	session := newFakeConsumerGroupSession()
+	claim := newFakeConsumerGroupClaim()
+	callbackCalls := 0
+	handler := newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
+		callbackCalls++
+		session.ctxCancel()
+		return errors.New("persistent handler failure")
+	})
+	claim.messages <- &sarama.ConsumerMessage{Topic: "test-topic", Value: []byte(`{"hello":"world"}`)}
+
+	if err := handler.ConsumeClaim(session, claim); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if callbackCalls != 1 {
+		t.Errorf("expected one callback attempt before cancellation, got %d", callbackCalls)
+	}
+	if session.markCount() != 0 {
+		t.Errorf("expected failed message to remain unmarked, marked %d times", session.markCount())
 	}
 }
 
@@ -403,6 +443,34 @@ func TestRunKeepsConsumingAfterTransientError(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("run did not return after the consumer group was closed")
+	}
+}
+
+func TestRunStopsRetryingWhenContextIsCanceled(t *testing.T) {
+	client := &fakeConsumerGroup{results: []error{errors.New("transient broker error")}}
+	consumer := &Consumer[consumerTestPayload]{
+		client:      client,
+		topicConfig: TopicConfig{Topic: "test-topic", ConsumerGroup: ptrString("test-group")},
+		groupHandler: newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
+			return nil
+		}),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		consumer.run(ctx)
+		close(done)
+	}()
+	waitForCalls(t, client, 1)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("run did not stop promptly after context cancellation")
+	}
+	if client.callCount() != 1 {
+		t.Errorf("expected no retry after cancellation, got %d Consume calls", client.callCount())
 	}
 }
 

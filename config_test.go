@@ -2,6 +2,7 @@ package kafka
 
 import (
 	"testing"
+	"time"
 
 	"github.com/IBM/sarama"
 )
@@ -233,17 +234,20 @@ func TestBuildClientConfig_AzureEventHub_AutoDetected(t *testing.T) {
 	if clientConfig.ApiVersionsRequest {
 		t.Error("expected ApiVersionsRequest to be disabled")
 	}
-	if clientConfig.Net.KeepAlive != 180000 {
+	if clientConfig.Net.KeepAlive != 180*time.Second {
 		t.Errorf("unexpected keep alive %v", clientConfig.Net.KeepAlive)
 	}
 	if clientConfig.Producer.Compression != sarama.CompressionNone {
 		t.Error("expected compression to be disabled")
 	}
-	if clientConfig.Producer.Timeout != 60000 {
+	if clientConfig.Producer.Timeout != 60*time.Second {
 		t.Errorf("unexpected producer timeout %v", clientConfig.Producer.Timeout)
 	}
 	if clientConfig.Producer.MaxMessageBytes != 1000000 {
 		t.Errorf("unexpected max message bytes %v", clientConfig.Producer.MaxMessageBytes)
+	}
+	if err := clientConfig.Validate(); err != nil {
+		t.Errorf("Event Hubs config is rejected by Sarama: %v", err)
 	}
 }
 

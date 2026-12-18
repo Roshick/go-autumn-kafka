@@ -6,6 +6,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/IBM/sarama"
 	"github.com/caarlos0/env/v11"
@@ -219,7 +220,7 @@ func buildAzureEventHubConfig(topicConfig TopicConfig) (*sarama.Config, error) {
 // a 1MB max message size.
 func applyAzureEventHubConfig(clientConfig *sarama.Config, connectionString string) {
 	clientConfig.Net.TLS.Enable = true
-	clientConfig.Net.KeepAlive = 180000
+	clientConfig.Net.KeepAlive = 180 * time.Second
 
 	clientConfig.Net.SASL.Enable = true
 	clientConfig.Net.SASL.Mechanism = sarama.SASLTypePlaintext
@@ -232,7 +233,7 @@ func applyAzureEventHubConfig(clientConfig *sarama.Config, connectionString stri
 	clientConfig.ApiVersionsRequest = false
 
 	clientConfig.Producer.Compression = sarama.CompressionNone
-	clientConfig.Producer.Timeout = 60000
+	clientConfig.Producer.Timeout = 60 * time.Second
 	clientConfig.Producer.MaxMessageBytes = 1000000
 }
 

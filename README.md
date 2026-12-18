@@ -6,7 +6,7 @@ Inspired by the go-autumn framework, go-autumn-kafka offers a lightweight Kafka 
 
 - **Type Safe**: Events are typed Go structs; marshalling/unmarshalling is handled for you.
 - **Sarama Free API**: The public surface is pure Go — sarama types never leak except through the explicit `WithTuning` escape hatch.
-- **Context Aware**: Producer calls respect context cancellation and deadlines.
+- **Context Aware**: Producer sends and shutdown respect context cancellation and deadlines.
 - **Optional Authentication**: SASL is only enabled when credentials are configured, so local clusters without auth just work.
 - **Sync and Async Producers**: Choose between broker-acked writes and fire-and-forget with delivery callbacks.
 - **Env Based Configuration**: Topic configs are loaded from a single JSON-valued environment variable.
@@ -76,7 +76,7 @@ func main() {
 }
 ```
 
-The sync producer blocks until the broker acknowledges the write (or the context is done). If you prefer higher throughput with fire-and-forget semantics, use the async producer:
+The sync producer blocks until the broker acknowledges the write (or the context is done). If a context is canceled after Sarama submitted a message, the send returns an error matching `kafka.ErrDeliveryOutcomeUnknown`; the message may still be delivered, so do not blindly retry it. A context canceled before submission returns its context error without sending. If you prefer higher throughput with fire-and-forget semantics, use the async producer:
 
 ### Async Producer
 
@@ -113,8 +113,8 @@ func main() {
 	if err != nil {
 		panic("failed to instantiate kafka async producer: " + err.Error())
 	}
-	// Close() flushes pending messages and waits for every delivery
-	// outcome to be reported before returning.
+	// Close() flushes pending messages and waits for delivery outcomes
+	// until its context is canceled.
 	defer producer.Close(context.TODO())
 
 	// Returns as soon as the message is enqueued, not when the broker
@@ -128,7 +128,7 @@ func main() {
 }
 ```
 
-Without callbacks, successful deliveries are logged at debug level and failures at error level.
+Without callbacks, successful deliveries are logged at debug level and failures at error level. `Close(ctx)` flushes and drains delivery results while the context remains active; if it expires, shutdown continues in the background. From a delivery callback, call `Close` with the callback's `ctx` to initiate shutdown without waiting on the callback itself.
 
 ### Consumer
 
@@ -175,7 +175,7 @@ func main() {
 }
 ```
 
-The callback runs on an internal goroutine. Returning an error marks the message as unprocessed — it will be redelivered and the error is logged. Messages that fail to unmarshal into the event type are skipped (marked as processed) so a single poison message cannot block the partition forever.
+The callback runs on an internal goroutine. Returning an error causes that same message to be retried, in partition order, after a short backoff; later messages in the partition are not processed until the callback succeeds or the consumer session is canceled. On cancellation, the failed message remains unmarked and Kafka can redeliver it in a later session. Messages that fail to unmarshal into the event type are logged, skipped, and marked as processed so a single malformed message cannot block the partition forever. This intentionally discards malformed records; route such records to a dead-letter topic before marking them if they must be retained.
 
 A brand-new consumer group starts at the newest offset by default; pass `kafka.WithInitialOffset(kafka.InitialOffsetOldest)` to replay the topic from the beginning (or set `"initialOffset": "oldest"` in the topic config).
 
@@ -186,6 +186,7 @@ All three constructors accept functional options:
 | Option | Description |
 |--------|-------------|
 | `kafka.WithAzureEventHub(connectionString)` | TLS on, SASL/PLAIN auth with the connection string, aggressive keep-alive, no compression, 60s produce timeout, 1MB max message size — the preset Azure Event Hub expects. |
+| `kafka.WithTLS(config)` | Enables TLS using the supplied `*tls.Config`; pass `nil` to use system TLS defaults. Credentials do not enable TLS automatically, so use this for authenticated non-Event-Hubs clusters that require encryption. |
 | `kafka.WithCompression(kafka.CompressionGzip)` | Set the producer compression codec (`none`, `gzip`, `snappy`, `lz4`, `zstd`). |
 | `kafka.WithInitialOffset(kafka.InitialOffsetOldest)` | Consumer only: where a new consumer group starts when it has no committed offset (`oldest` replays the topic's retained messages, `newest` — the default — only delivers messages produced after the group first joins). Existing groups with committed offsets are unaffected. |
 | `kafka.OnDeliverySuccess(func(ctx, kafka.DeliveryResult))` | Async producer only: invoked for every broker-acked message. |
@@ -193,6 +194,8 @@ All three constructors accept functional options:
 | `kafka.WithTuning(func(*sarama.Config))` | Escape hatch for raw sarama configuration. Use only if you accept sarama as a direct dependency of your module. |
 
 Options are applied on top of the settings derived from the topic config (SASL and friends), so an option may override them.
+
+For example, pass `kafka.WithTLS(nil)` to `CreateSyncProducer`, `CreateAsyncProducer`, or `CreateConsumer` to enable TLS with system certificate roots. Azure Event Hubs already enables TLS through its preset; adding `WithTLS` is optional and does not change its required SASL V0 handshake.
 
 ## Configuration
 
@@ -274,7 +277,7 @@ func main() {
 
 Authentication is optional. If no `username` and no password are configured, SASL is disabled entirely and the producer/consumer talks to the cluster in plaintext — which is the right setup for local development clusters (e.g. a plain Docker Compose Kafka).
 
-When credentials are configured, the following mechanisms are supported via `authType`:
+When credentials are configured, the following mechanisms are supported via `authType`. SASL credentials alone do not enable TLS; without `kafka.WithTLS(...)`, the connection remains plaintext, which can expose credentials and message data. Enable TLS for brokers that support it (Event Hubs does so automatically):
 
 | `authType`         | Description                        |
 |--------------------|------------------------------------|
@@ -328,8 +331,8 @@ v1.0.0 is a breaking release. Changes from 0.x:
 - **Import path**: the package moved out of `pkg/`. Import `github.com/Roshick/go-autumn-kafka` instead of `github.com/Roshick/go-autumn-kafka/pkg/kafka`.
 - **Configuration**: the go-autumn-config based setup is gone. Use `kafka.NewConfig()` + `config.ObtainValuesFromEnv()` and `config.TopicConfig(key)` (the field is `Topics`, the accessor is `TopicConfig`).
 - **Client tuning**: constructors no longer take a `*sarama.Config` preset. Pass options instead: `kafka.WithAzureEventHub(connectionString)` replaces `kafka.CreateAzureEventHubConfig()`, `kafka.WithCompression(...)` sets the codec, and `kafka.WithTuning(func(*sarama.Config))` is the raw escape hatch.
-- **Async deliveries**: `Successes()` and `Errors()` channels are gone. Register `kafka.OnDeliverySuccess` / `kafka.OnDeliveryError` callbacks instead; `Close()` now waits until every delivery outcome has been reported.
-- **Consumer callbacks**: the callback type is now the named `kafka.ReceiveCallback[E]`. Returning an error marks the message unprocessed (redelivery); messages that fail to unmarshal are skipped instead of delivered as zero-value events.
+- **Async deliveries**: `Successes()` and `Errors()` channels are gone. Register `kafka.OnDeliverySuccess` / `kafka.OnDeliveryError` callbacks instead; `Close(ctx)` waits for delivery outcomes until the context is canceled, after which shutdown continues in the background.
+- **Consumer callbacks**: the callback type is now the named `kafka.ReceiveCallback[E]`. Returning an error retries that message in partition order until success or session cancellation; messages that fail to unmarshal are skipped and marked instead of delivered as zero-value events.
 
 ## Contributing
 
