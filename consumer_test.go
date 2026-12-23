@@ -1,3 +1,4 @@
+//nolint:testpackage // the tests exercise unexported internals of the kafka package
 package kafka
 
 import (
@@ -39,11 +40,11 @@ func (f *fakeConsumerGroupSession) Commit() {
 	defer f.mu.Unlock()
 	f.committed++
 }
-func (f *fakeConsumerGroupSession) MarkOffset(topic string, partition int32, offset int64, metadata string) {
+func (f *fakeConsumerGroupSession) MarkOffset(_ string, _ int32, _ int64, _ string) {
 }
-func (f *fakeConsumerGroupSession) ResetOffset(topic string, partition int32, offset int64, metadata string) {
+func (f *fakeConsumerGroupSession) ResetOffset(_ string, _ int32, _ int64, _ string) {
 }
-func (f *fakeConsumerGroupSession) MarkMessage(msg *sarama.ConsumerMessage, metadata string) {
+func (f *fakeConsumerGroupSession) MarkMessage(msg *sarama.ConsumerMessage, _ string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.marked = append(f.marked, msg)
@@ -93,6 +94,7 @@ type fakeConsumerGroup struct {
 
 type waitingConsumerGroup struct {
 	*fakeConsumerGroup
+
 	started        chan struct{}
 	stopped        chan struct{}
 	release        chan struct{}
@@ -103,11 +105,12 @@ type waitingConsumerGroup struct {
 
 type claimConsumerGroup struct {
 	*fakeConsumerGroup
+
 	claim   *fakeConsumerGroupClaim
 	session *fakeConsumerGroupSession
 }
 
-func (f *claimConsumerGroup) Consume(ctx context.Context, topics []string, handler sarama.ConsumerGroupHandler) error {
+func (f *claimConsumerGroup) Consume(ctx context.Context, _ []string, handler sarama.ConsumerGroupHandler) error {
 	f.session = &fakeConsumerGroupSession{ctx: ctx}
 	claimDone := make(chan error, 1)
 	go func() {
@@ -116,7 +119,11 @@ func (f *claimConsumerGroup) Consume(ctx context.Context, topics []string, handl
 	return <-claimDone
 }
 
-func (f *waitingConsumerGroup) Consume(ctx context.Context, topics []string, handler sarama.ConsumerGroupHandler) error {
+func (f *waitingConsumerGroup) Consume(
+	ctx context.Context,
+	_ []string,
+	_ sarama.ConsumerGroupHandler,
+) error {
 	close(f.started)
 	if f.waitForRelease {
 		<-f.release
@@ -138,7 +145,7 @@ func (f *waitingConsumerGroup) Close() error {
 	return f.fakeConsumerGroup.Close()
 }
 
-func (f *fakeConsumerGroup) Consume(ctx context.Context, topics []string, handler sarama.ConsumerGroupHandler) error {
+func (f *fakeConsumerGroup) Consume(_ context.Context, topics []string, _ sarama.ConsumerGroupHandler) error {
 	f.mu.Lock()
 	f.calls++
 	f.topics = topics
@@ -155,11 +162,11 @@ func (f *fakeConsumerGroup) Consume(ctx context.Context, topics []string, handle
 	return err
 }
 
-func (f *fakeConsumerGroup) Errors() <-chan error                 { return make(chan error) }
-func (f *fakeConsumerGroup) Pause(partitions map[string][]int32)  {}
-func (f *fakeConsumerGroup) Resume(partitions map[string][]int32) {}
-func (f *fakeConsumerGroup) PauseAll()                            {}
-func (f *fakeConsumerGroup) ResumeAll()                           {}
+func (f *fakeConsumerGroup) Errors() <-chan error        { return make(chan error) }
+func (f *fakeConsumerGroup) Pause(_ map[string][]int32)  {}
+func (f *fakeConsumerGroup) Resume(_ map[string][]int32) {}
+func (f *fakeConsumerGroup) PauseAll()                   {}
+func (f *fakeConsumerGroup) ResumeAll()                  {}
 
 func (f *fakeConsumerGroup) Close() error {
 	f.mu.Lock()
@@ -188,27 +195,32 @@ type consumerTestPayload struct {
 	Hello string `json:"hello"`
 }
 
-func newTestGroupHandler(received func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error) *groupHandler[consumerTestPayload] {
+func newTestGroupHandler(
+	received func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error,
+) *groupHandler[consumerTestPayload] {
 	return &groupHandler[consumerTestPayload]{receiveCallback: received}
 }
 
 func TestConsumeClaimPassesKeyEventAndTimestampToCallback(t *testing.T) {
+	t.Parallel()
 	session := newFakeConsumerGroupSession()
 	claim := newFakeConsumerGroupClaim()
-	handler := newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
-		if key == nil {
-			t.Error("expected a key to be passed to the callback")
-		} else if *key != "key-1" {
-			t.Errorf("expected key %q, got %q", "key-1", *key)
-		}
-		if event.Hello != "world" {
-			t.Errorf("expected event {world}, got %+v", event)
-		}
-		if timestamp.IsZero() {
-			t.Error("expected a timestamp")
-		}
-		return nil
-	})
+	handler := newTestGroupHandler(
+		func(_ context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
+			if key == nil {
+				t.Error("expected a key to be passed to the callback")
+			} else if *key != "key-1" {
+				t.Errorf("expected key %q, got %q", "key-1", *key)
+			}
+			if event.Hello != "world" {
+				t.Errorf("expected event {world}, got %+v", event)
+			}
+			if timestamp.IsZero() {
+				t.Error("expected a timestamp")
+			}
+			return nil
+		},
+	)
 
 	timestamp := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	claim.messages <- &sarama.ConsumerMessage{
@@ -228,17 +240,20 @@ func TestConsumeClaimPassesKeyEventAndTimestampToCallback(t *testing.T) {
 }
 
 func TestConsumeClaimPassesNilKeyWhenMessageHasNoKey(t *testing.T) {
+	t.Parallel()
 	session := newFakeConsumerGroupSession()
 	claim := newFakeConsumerGroupClaim()
 
 	called := make(chan struct{})
-	handler := newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
-		if key != nil {
-			t.Errorf("expected a nil key, got %q", *key)
-		}
-		close(called)
-		return nil
-	})
+	handler := newTestGroupHandler(
+		func(_ context.Context, key *string, _ *consumerTestPayload, _ time.Time) error {
+			if key != nil {
+				t.Errorf("expected a nil key, got %q", *key)
+			}
+			close(called)
+			return nil
+		},
+	)
 
 	claim.messages <- &sarama.ConsumerMessage{
 		Topic: "test-topic",
@@ -256,20 +271,23 @@ func TestConsumeClaimPassesNilKeyWhenMessageHasNoKey(t *testing.T) {
 }
 
 func TestConsumeClaimRetriesFailedCallbackBeforeNextMessage(t *testing.T) {
+	t.Parallel()
 	session := newFakeConsumerGroupSession()
 	claim := newFakeConsumerGroupClaim()
 	errBoom := errors.New("handler failed")
 	var received []string
 	callCount := 0
 
-	handler := newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
-		received = append(received, event.Hello)
-		callCount++
-		if callCount == 1 {
-			return errBoom
-		}
-		return nil
-	})
+	handler := newTestGroupHandler(
+		func(_ context.Context, _ *string, event *consumerTestPayload, _ time.Time) error {
+			received = append(received, event.Hello)
+			callCount++
+			if callCount == 1 {
+				return errBoom
+			}
+			return nil
+		},
+	)
 
 	claim.messages <- &sarama.ConsumerMessage{
 		Topic: "test-topic",
@@ -284,8 +302,13 @@ func TestConsumeClaimRetriesFailedCallbackBeforeNextMessage(t *testing.T) {
 	if err := handler.ConsumeClaim(session, claim); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if callCount != 3 || len(received) != 3 || received[0] != "first" || received[1] != "first" || received[2] != "second" {
-		t.Errorf("expected the first message to be retried before the second, got calls=%d events=%v", callCount, received)
+	if callCount != 3 || len(received) != 3 || received[0] != "first" || received[1] != "first" ||
+		received[2] != "second" {
+		t.Errorf(
+			"expected the first message to be retried before the second, got calls=%d events=%v",
+			callCount,
+			received,
+		)
 	}
 	if session.markCount() != 2 {
 		t.Errorf("expected both successful messages to be marked, marked %d times", session.markCount())
@@ -293,6 +316,7 @@ func TestConsumeClaimRetriesFailedCallbackBeforeNextMessage(t *testing.T) {
 }
 
 func TestCallbackRetryBackoffDoublesToCap(t *testing.T) {
+	t.Parallel()
 	backoff := callbackRetryInitialBackoff
 	want := []time.Duration{
 		200 * time.Millisecond,
@@ -312,6 +336,7 @@ func TestCallbackRetryBackoffDoublesToCap(t *testing.T) {
 }
 
 func TestStalledPartitionSnapshotFiltersByAgeAndSorts(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	tracker := newStalledPartitionTracker(func() time.Time { return now })
 	consumer := &Consumer[consumerTestPayload]{stalls: tracker}
@@ -326,7 +351,8 @@ func TestStalledPartitionSnapshotFiltersByAgeAndSorts(t *testing.T) {
 	now = now.Add(2 * time.Second)
 
 	filtered := consumer.StalledPartitions(5 * time.Second)
-	if len(filtered) != 1 || filtered[0].Topic != "z-topic" || filtered[0].Partition != 2 || !filtered[0].Since.Equal(olderSince) {
+	if len(filtered) != 1 || filtered[0].Topic != "z-topic" || filtered[0].Partition != 2 ||
+		!filtered[0].Since.Equal(olderSince) {
 		t.Fatalf("expected only the older stall, got %+v", filtered)
 	}
 
@@ -343,6 +369,7 @@ func TestStalledPartitionSnapshotFiltersByAgeAndSorts(t *testing.T) {
 }
 
 func TestOldClaimCannotClearNewClaimStall(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	tracker := newStalledPartitionTracker(func() time.Time { return now })
 	consumer := &Consumer[consumerTestPayload]{stalls: tracker}
@@ -355,12 +382,14 @@ func TestOldClaimCannotClearNewClaimStall(t *testing.T) {
 	tracker.clearClaim(oldClaim)
 
 	stalled := consumer.StalledPartitions(0)
-	if len(stalled) != 1 || stalled[0].Topic != "test-topic" || stalled[0].Partition != 3 || !stalled[0].Since.Equal(newSince) {
+	if len(stalled) != 1 || stalled[0].Topic != "test-topic" || stalled[0].Partition != 3 ||
+		!stalled[0].Since.Equal(newSince) {
 		t.Fatalf("expected old claim cleanup to preserve the new claim stall, got %+v", stalled)
 	}
 }
 
 func TestStalledPartitionClearsAfterCallbackRecovery(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	tracker := newStalledPartitionTracker(func() time.Time { return now })
 	consumer := &Consumer[consumerTestPayload]{stalls: tracker}
@@ -373,7 +402,7 @@ func TestStalledPartitionClearsAfterCallbackRecovery(t *testing.T) {
 	attempts := 0
 	handler := &groupHandler[consumerTestPayload]{
 		stalls: tracker,
-		receiveCallback: func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
+		receiveCallback: func(_ context.Context, _ *string, _ *consumerTestPayload, _ time.Time) error {
 			attempts++
 			if attempts == 1 {
 				return errors.New("temporary failure")
@@ -392,7 +421,8 @@ func TestStalledPartitionClearsAfterCallbackRecovery(t *testing.T) {
 		t.Fatal("callback was not retried")
 	}
 	stalled := consumer.StalledPartitions(0)
-	if len(stalled) != 1 || stalled[0].Topic != claim.topic || stalled[0].Partition != claim.partition || !stalled[0].Since.Equal(now) {
+	if len(stalled) != 1 || stalled[0].Topic != claim.topic || stalled[0].Partition != claim.partition ||
+		!stalled[0].Since.Equal(now) {
 		t.Fatalf("expected the recovered partition to be visible with its first-failure time, got %+v", stalled)
 	}
 	now = now.Add(3 * time.Second)
@@ -417,7 +447,9 @@ func TestStalledPartitionClearsAfterCallbackRecovery(t *testing.T) {
 	}
 }
 
+//nolint:gocognit // the stalled-partition scenario needs setup, deliveries and cancellation in one flow
 func TestStalledPartitionDoesNotBlockOthersAndClearsOnCancellation(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	tracker := newStalledPartitionTracker(func() time.Time { return now })
 	consumer := &Consumer[consumerTestPayload]{stalls: tracker}
@@ -429,7 +461,7 @@ func TestStalledPartitionDoesNotBlockOthersAndClearsOnCancellation(t *testing.T)
 	healthyEvents := make(chan string, 2)
 	handler := &groupHandler[consumerTestPayload]{
 		stalls: tracker,
-		receiveCallback: func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
+		receiveCallback: func(_ context.Context, _ *string, event *consumerTestPayload, _ time.Time) error {
 			if event.Hello == "stalled" {
 				select {
 				case firstFailure <- struct{}{}:
@@ -499,14 +531,17 @@ func TestStalledPartitionDoesNotBlockOthersAndClearsOnCancellation(t *testing.T)
 }
 
 func TestConsumeClaimMalformedMessageDoesNotBlockFollowingMessages(t *testing.T) {
+	t.Parallel()
 	session := newFakeConsumerGroupSession()
 	claim := newFakeConsumerGroupClaim()
 
 	called := false
-	handler := newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
-		called = true
-		return nil
-	})
+	handler := newTestGroupHandler(
+		func(_ context.Context, _ *string, _ *consumerTestPayload, _ time.Time) error {
+			called = true
+			return nil
+		},
+	)
 
 	// A string cannot be unmarshalled into a struct.
 	claim.messages <- &sarama.ConsumerMessage{
@@ -531,14 +566,17 @@ func TestConsumeClaimMalformedMessageDoesNotBlockFollowingMessages(t *testing.T)
 }
 
 func TestConsumeClaimStopsRetryingCallbackWhenSessionIsCanceled(t *testing.T) {
+	t.Parallel()
 	session := newFakeConsumerGroupSession()
 	claim := newFakeConsumerGroupClaim()
 	callbackCalls := 0
-	handler := newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
-		callbackCalls++
-		session.ctxCancel()
-		return errors.New("persistent handler failure")
-	})
+	handler := newTestGroupHandler(
+		func(_ context.Context, _ *string, _ *consumerTestPayload, _ time.Time) error {
+			callbackCalls++
+			session.ctxCancel()
+			return errors.New("persistent handler failure")
+		},
+	)
 	claim.messages <- &sarama.ConsumerMessage{Topic: "test-topic", Value: []byte(`{"hello":"world"}`)}
 
 	if err := handler.ConsumeClaim(session, claim); err != nil {
@@ -553,13 +591,16 @@ func TestConsumeClaimStopsRetryingCallbackWhenSessionIsCanceled(t *testing.T) {
 }
 
 func TestConsumeClaimMarksTombstonesWithoutDeliveryOption(t *testing.T) {
+	t.Parallel()
 	session := newFakeConsumerGroupSession()
 	claim := newFakeConsumerGroupClaim()
 
-	handler := newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
-		t.Error("the callback must not be invoked for a tombstone message")
-		return nil
-	})
+	handler := newTestGroupHandler(
+		func(_ context.Context, _ *string, _ *consumerTestPayload, _ time.Time) error {
+			t.Error("the callback must not be invoked for a tombstone message")
+			return nil
+		},
+	)
 
 	claim.messages <- &sarama.ConsumerMessage{Topic: "test-topic", Key: []byte("key-1")}
 	close(claim.messages)
@@ -568,18 +609,24 @@ func TestConsumeClaimMarksTombstonesWithoutDeliveryOption(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if session.markCount() != 1 {
-		t.Errorf("expected a tombstone to be marked without invoking the callback, marked %d times", session.markCount())
+		t.Errorf(
+			"expected a tombstone to be marked without invoking the callback, marked %d times",
+			session.markCount(),
+		)
 	}
 }
 
 func TestConsumeClaimReturnsWhenMessageChannelIsClosed(t *testing.T) {
+	t.Parallel()
 	session := newFakeConsumerGroupSession()
 	claim := newFakeConsumerGroupClaim()
 	close(claim.messages)
 
-	handler := newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
-		return nil
-	})
+	handler := newTestGroupHandler(
+		func(_ context.Context, _ *string, _ *consumerTestPayload, _ time.Time) error {
+			return nil
+		},
+	)
 
 	if err := handler.ConsumeClaim(session, claim); err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -587,12 +634,15 @@ func TestConsumeClaimReturnsWhenMessageChannelIsClosed(t *testing.T) {
 }
 
 func TestConsumeClaimReturnsWhenSessionContextIsDone(t *testing.T) {
+	t.Parallel()
 	session := newFakeConsumerGroupSession()
 	claim := newFakeConsumerGroupClaim()
 
-	handler := newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
-		return nil
-	})
+	handler := newTestGroupHandler(
+		func(_ context.Context, _ *string, _ *consumerTestPayload, _ time.Time) error {
+			return nil
+		},
+	)
 
 	go func() {
 		time.Sleep(20 * time.Millisecond)
@@ -605,14 +655,17 @@ func TestConsumeClaimReturnsWhenSessionContextIsDone(t *testing.T) {
 }
 
 func TestConsumeClaimProcessesMultipleMessagesInOrder(t *testing.T) {
+	t.Parallel()
 	session := newFakeConsumerGroupSession()
 	claim := newFakeConsumerGroupClaim()
 
 	var received []string
-	handler := newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
-		received = append(received, event.Hello)
-		return nil
-	})
+	handler := newTestGroupHandler(
+		func(_ context.Context, _ *string, event *consumerTestPayload, _ time.Time) error {
+			received = append(received, event.Hello)
+			return nil
+		},
+	)
 
 	claim.messages <- &sarama.ConsumerMessage{Topic: "test-topic", Value: []byte(`{"hello":"one"}`)}
 	claim.messages <- &sarama.ConsumerMessage{Topic: "test-topic", Value: []byte(`{"hello":"two"}`)}
@@ -631,6 +684,7 @@ func TestConsumeClaimProcessesMultipleMessagesInOrder(t *testing.T) {
 }
 
 func TestConsumeClaimMarksTombstoneWithoutInvokingCallback(t *testing.T) {
+	t.Parallel()
 	session := newFakeConsumerGroupSession()
 	claim := newFakeConsumerGroupClaim()
 	tombstone := &sarama.ConsumerMessage{
@@ -658,14 +712,16 @@ func TestConsumeClaimMarksTombstoneWithoutInvokingCallback(t *testing.T) {
 	close(claim.messages)
 
 	var callbackEvents []string
-	handler := newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
-		if event == nil {
-			t.Errorf("unexpected callback event: %+v", event)
+	handler := newTestGroupHandler(
+		func(_ context.Context, _ *string, event *consumerTestPayload, _ time.Time) error {
+			if event == nil {
+				t.Errorf("unexpected callback event: %+v", event)
+				return nil
+			}
+			callbackEvents = append(callbackEvents, event.Hello)
 			return nil
-		}
-		callbackEvents = append(callbackEvents, event.Hello)
-		return nil
-	})
+		},
+	)
 	if err := handler.ConsumeClaim(session, claim); err != nil {
 		t.Fatalf("consume claim: %v", err)
 	}
@@ -673,7 +729,10 @@ func TestConsumeClaimMarksTombstoneWithoutInvokingCallback(t *testing.T) {
 		t.Errorf("expected JSON null then following event callbacks, got %q", callbackEvents)
 	}
 	if session.markCount() != 3 {
-		t.Fatalf("expected the tombstone, JSON null, and following event to be marked, got %d marks", session.markCount())
+		t.Fatalf(
+			"expected the tombstone, JSON null, and following event to be marked, got %d marks",
+			session.markCount(),
+		)
 	}
 	if session.marked[0] != tombstone || session.marked[1] != jsonNull || session.marked[2] != following {
 		t.Errorf("expected tombstone, JSON null, then following message to be marked")
@@ -681,6 +740,7 @@ func TestConsumeClaimMarksTombstoneWithoutInvokingCallback(t *testing.T) {
 }
 
 func TestConsumeClaimDeliversTombstonesAndRetriesInOrder(t *testing.T) {
+	t.Parallel()
 	session := newFakeConsumerGroupSession()
 	claim := newFakeConsumerGroupClaim()
 	tombstone := &sarama.ConsumerMessage{
@@ -702,21 +762,23 @@ func TestConsumeClaimDeliversTombstonesAndRetriesInOrder(t *testing.T) {
 
 	var callbackOrder []string
 	tombstoneAttempts := 0
-	handler := newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
-		if event == nil {
-			callbackOrder = append(callbackOrder, "tombstone")
-			if key == nil || *key != "deleted-key" {
-				t.Errorf("expected tombstone key to be passed, got %v", key)
+	handler := newTestGroupHandler(
+		func(_ context.Context, key *string, event *consumerTestPayload, _ time.Time) error {
+			if event == nil {
+				callbackOrder = append(callbackOrder, "tombstone")
+				if key == nil || *key != "deleted-key" {
+					t.Errorf("expected tombstone key to be passed, got %v", key)
+				}
+				tombstoneAttempts++
+				if tombstoneAttempts == 1 {
+					return errors.New("temporary delete handler failure")
+				}
+				return nil
 			}
-			tombstoneAttempts++
-			if tombstoneAttempts == 1 {
-				return errors.New("temporary delete handler failure")
-			}
+			callbackOrder = append(callbackOrder, event.Hello)
 			return nil
-		}
-		callbackOrder = append(callbackOrder, event.Hello)
-		return nil
-	})
+		},
+	)
 	handler.deliverTombstones = true
 	if err := handler.ConsumeClaim(session, claim); err != nil {
 		t.Fatalf("consume claim: %v", err)
@@ -735,11 +797,16 @@ func TestConsumeClaimDeliversTombstonesAndRetriesInOrder(t *testing.T) {
 		t.Fatalf("expected recovered tombstone and following event to be marked, got %d marks", session.markCount())
 	}
 	if session.marked[0] != tombstone || session.marked[1] != following {
-		t.Errorf("expected tombstone then following message to be marked, got offsets %d and %d", session.marked[0].Offset, session.marked[1].Offset)
+		t.Errorf(
+			"expected tombstone then following message to be marked, got offsets %d and %d",
+			session.marked[0].Offset,
+			session.marked[1].Offset,
+		)
 	}
 }
 
 func TestGroupHandlerSetupAndCleanupReturnNil(t *testing.T) {
+	t.Parallel()
 	session := newFakeConsumerGroupSession()
 	handler := newTestGroupHandler(nil)
 
@@ -756,14 +823,17 @@ func TestGroupHandlerSetupAndCleanupReturnNil(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestRunReturnsWhenConsumerGroupIsClosed(t *testing.T) {
+	t.Parallel()
 	client := &fakeConsumerGroup{results: []error{sarama.ErrClosedConsumerGroup}}
 	consumer := &Consumer[consumerTestPayload]{
 		client:      client,
 		done:        make(chan struct{}),
-		topicConfig: TopicConfig{Topic: "test-topic", ConsumerGroup: ptrString("test-group")},
-		groupHandler: newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
-			return nil
-		}),
+		topicConfig: TopicConfig{Topic: "test-topic", ConsumerGroup: new("test-group")},
+		groupHandler: newTestGroupHandler(
+			func(_ context.Context, _ *string, _ *consumerTestPayload, _ time.Time) error {
+				return nil
+			},
+		),
 	}
 
 	done := make(chan struct{})
@@ -783,18 +853,20 @@ func TestRunReturnsWhenConsumerGroupIsClosed(t *testing.T) {
 }
 
 func TestRunKeepsConsumingAfterTransientError(t *testing.T) {
+	t.Parallel()
 	client := &fakeConsumerGroup{results: []error{errors.New("transient broker error")}}
 	consumer := &Consumer[consumerTestPayload]{
 		client:      client,
 		done:        make(chan struct{}),
-		topicConfig: TopicConfig{Topic: "test-topic", ConsumerGroup: ptrString("test-group")},
-		groupHandler: newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
-			return nil
-		}),
+		topicConfig: TopicConfig{Topic: "test-topic", ConsumerGroup: new("test-group")},
+		groupHandler: newTestGroupHandler(
+			func(_ context.Context, _ *string, _ *consumerTestPayload, _ time.Time) error {
+				return nil
+			},
+		),
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	done := make(chan struct{})
 	go func() {
 		consumer.run(ctx)
@@ -816,14 +888,17 @@ func TestRunKeepsConsumingAfterTransientError(t *testing.T) {
 }
 
 func TestRunStopsRetryingWhenContextIsCanceled(t *testing.T) {
+	t.Parallel()
 	client := &fakeConsumerGroup{results: []error{errors.New("transient broker error")}}
 	consumer := &Consumer[consumerTestPayload]{
 		client:      client,
 		done:        make(chan struct{}),
-		topicConfig: TopicConfig{Topic: "test-topic", ConsumerGroup: ptrString("test-group")},
-		groupHandler: newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
-			return nil
-		}),
+		topicConfig: TopicConfig{Topic: "test-topic", ConsumerGroup: new("test-group")},
+		groupHandler: newTestGroupHandler(
+			func(_ context.Context, _ *string, _ *consumerTestPayload, _ time.Time) error {
+				return nil
+			},
+		),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -845,14 +920,17 @@ func TestRunStopsRetryingWhenContextIsCanceled(t *testing.T) {
 }
 
 func TestRunRecoversPanic(t *testing.T) {
+	t.Parallel()
 	client := &fakeConsumerGroup{panicFn: func() { panic("boom") }}
 	consumer := &Consumer[consumerTestPayload]{
 		client:      client,
 		done:        make(chan struct{}),
-		topicConfig: TopicConfig{Topic: "test-topic", ConsumerGroup: ptrString("test-group")},
-		groupHandler: newTestGroupHandler(func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
-			return nil
-		}),
+		topicConfig: TopicConfig{Topic: "test-topic", ConsumerGroup: new("test-group")},
+		groupHandler: newTestGroupHandler(
+			func(_ context.Context, _ *string, _ *consumerTestPayload, _ time.Time) error {
+				return nil
+			},
+		),
 	}
 
 	done := make(chan struct{})
@@ -872,7 +950,10 @@ func TestRunRecoversPanic(t *testing.T) {
 	if client.callCount() < 1 {
 		t.Error("expected Consume to have been called before the panic")
 	}
-	if err := consumer.Wait(context.Background()); err == nil || !strings.Contains(err.Error(), "panic in kafka consumer") {
+	if err := consumer.Wait(
+		context.Background(),
+	); err == nil ||
+		!strings.Contains(err.Error(), "panic in kafka consumer") {
 		t.Errorf("expected Wait to report the panic, got %v", err)
 	}
 }
@@ -894,9 +975,10 @@ func waitForCalls(t *testing.T, client *fakeConsumerGroup, calls int) {
 // ---------------------------------------------------------------------------
 
 func TestCreateConsumerRequiresConsumerGroup(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
-	callback := func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
+	callback := func(_ context.Context, _ *string, _ *consumerTestPayload, _ time.Time) error {
 		return nil
 	}
 
@@ -905,14 +987,19 @@ func TestCreateConsumerRequiresConsumerGroup(t *testing.T) {
 	}
 
 	empty := ""
-	if _, err := CreateConsumer[consumerTestPayload](ctx, TopicConfig{Topic: "test-topic", ConsumerGroup: &empty}, callback); err == nil {
+	if _, err := CreateConsumer[consumerTestPayload](
+		ctx,
+		TopicConfig{Topic: "test-topic", ConsumerGroup: &empty},
+		callback,
+	); err == nil {
 		t.Error("expected an error when the consumer group is empty")
 	}
 }
 
 func TestCreateConsumerRejectsInvalidInitialOffsetBeforeConnecting(t *testing.T) {
+	t.Parallel()
 	group := "test-group"
-	callback := func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
+	callback := func(_ context.Context, _ *string, _ *consumerTestPayload, _ time.Time) error {
 		return nil
 	}
 	topicConfig := TopicConfig{
@@ -927,13 +1014,19 @@ func TestCreateConsumerRejectsInvalidInitialOffsetBeforeConnecting(t *testing.T)
 	}
 
 	topicConfig.InitialOffset = InitialOffsetNewest
-	_, err = CreateConsumer[consumerTestPayload](context.Background(), topicConfig, callback, WithInitialOffset(InitialOffset("smallest")))
+	_, err = CreateConsumer[consumerTestPayload](
+		context.Background(),
+		topicConfig,
+		callback,
+		WithInitialOffset(InitialOffset("smallest")),
+	)
 	if err == nil || !strings.Contains(err.Error(), "unsupported initial offset") {
 		t.Fatalf("expected an invalid option offset error before broker connection, got %v", err)
 	}
 }
 
 func TestConsumerCloseCancelsLoopAndWaitsForClientClose(t *testing.T) {
+	t.Parallel()
 	group := &waitingConsumerGroup{
 		fakeConsumerGroup: &fakeConsumerGroup{},
 		started:           make(chan struct{}),
@@ -952,7 +1045,7 @@ func TestConsumerCloseCancelsLoopAndWaitsForClientClose(t *testing.T) {
 	defer closeCancel()
 	var closeWG sync.WaitGroup
 	closeWG.Add(2)
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		go func() {
 			defer closeWG.Done()
 			consumer.Close(closeCtx)
@@ -975,6 +1068,7 @@ func TestConsumerCloseCancelsLoopAndWaitsForClientClose(t *testing.T) {
 }
 
 func TestConsumerWaitReturnsClientCloseError(t *testing.T) {
+	t.Parallel()
 	client := &fakeConsumerGroup{closeErr: errors.New("close failure")}
 	ctx, cancel := context.WithCancel(context.Background())
 	consumer := &Consumer[consumerTestPayload]{client: client, cancel: cancel, done: make(chan struct{})}
@@ -989,6 +1083,7 @@ func TestConsumerWaitReturnsClientCloseError(t *testing.T) {
 }
 
 func TestConsumerCloseHonorsContextAndWaitsCanBeRetried(t *testing.T) {
+	t.Parallel()
 	group := &waitingConsumerGroup{
 		fakeConsumerGroup: &fakeConsumerGroup{},
 		started:           make(chan struct{}),
@@ -1033,6 +1128,7 @@ func TestConsumerCloseHonorsContextAndWaitsCanBeRetried(t *testing.T) {
 }
 
 func TestConsumerStopFromCallbackDoesNotDeadlock(t *testing.T) {
+	t.Parallel()
 	claim := newFakeConsumerGroupClaim()
 	claim.messages <- &sarama.ConsumerMessage{Topic: claim.topic, Value: []byte(`{"hello":"stop"}`)}
 	group := &claimConsumerGroup{fakeConsumerGroup: &fakeConsumerGroup{}, claim: claim}
@@ -1040,10 +1136,12 @@ func TestConsumerStopFromCallbackDoesNotDeadlock(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	consumer.cancel = cancel
 	consumer.topicConfig.Topic = "test-topic"
-	consumer.groupHandler = &groupHandler[consumerTestPayload]{receiveCallback: func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
-		consumer.Stop()
-		return nil
-	}}
+	consumer.groupHandler = &groupHandler[consumerTestPayload]{
+		receiveCallback: func(_ context.Context, _ *string, _ *consumerTestPayload, _ time.Time) error {
+			consumer.Stop()
+			return nil
+		},
+	}
 	go consumer.run(ctx)
 
 	waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1060,22 +1158,29 @@ func TestConsumerStopFromCallbackDoesNotDeadlock(t *testing.T) {
 }
 
 func TestConsumerCallbackPanicStopsAndReportsError(t *testing.T) {
+	t.Parallel()
 	for _, stopBeforePanic := range []bool{false, true} {
 		name := "panic initiates shutdown"
 		if stopBeforePanic {
 			name = "panic during shutdown"
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			claim := newFakeConsumerGroupClaim()
 			claim.messages <- &sarama.ConsumerMessage{Topic: claim.topic, Value: []byte(`{"hello":"panic"}`)}
 			claim.messages <- &sarama.ConsumerMessage{Topic: claim.topic, Value: []byte(`{"hello":"later"}`)}
 			group := &claimConsumerGroup{fakeConsumerGroup: &fakeConsumerGroup{}, claim: claim}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			consumer := &Consumer[consumerTestPayload]{client: group, cancel: cancel, done: make(chan struct{}), topicConfig: TopicConfig{Topic: claim.topic}}
+			consumer := &Consumer[consumerTestPayload]{
+				client:      group,
+				cancel:      cancel,
+				done:        make(chan struct{}),
+				topicConfig: TopicConfig{Topic: claim.topic},
+			}
 			callbackCalls := 0
 			consumer.groupHandler = &groupHandler[consumerTestPayload]{
-				receiveCallback: func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
+				receiveCallback: func(_ context.Context, _ *string, _ *consumerTestPayload, _ time.Time) error {
 					callbackCalls++
 					if stopBeforePanic {
 						consumer.Stop()
@@ -1088,7 +1193,10 @@ func TestConsumerCallbackPanicStopsAndReportsError(t *testing.T) {
 
 			waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer waitCancel()
-			if err := consumer.Wait(waitCtx); err == nil || !strings.Contains(err.Error(), "panic in kafka receive callback") {
+			if err := consumer.Wait(
+				waitCtx,
+			); err == nil ||
+				!strings.Contains(err.Error(), "panic in kafka receive callback") {
 				t.Fatalf("expected Wait to report callback panic, got %v", err)
 			}
 			if callbackCalls != 1 {

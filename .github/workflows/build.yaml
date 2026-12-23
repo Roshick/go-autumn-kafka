@@ -27,7 +27,21 @@ jobs:
             gofmt -d .
             exit 1
           fi
-
+  golangci-lint:
+    name: 🔍 golangci-lint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v10.0.0
+        with:
+          version: v2.16.0
+          args: --timeout 5m
   test:
     name: 🧪 Test
     runs-on: ubuntu-latest

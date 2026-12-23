@@ -108,6 +108,8 @@ func WithCompression(compression Compression) Option {
 			c.config.Producer.Compression = sarama.CompressionLZ4
 		case CompressionZstd:
 			c.config.Producer.Compression = sarama.CompressionZSTD
+		case CompressionNone:
+			c.config.Producer.Compression = sarama.CompressionNone
 		default:
 			c.config.Producer.Compression = sarama.CompressionNone
 		}
@@ -156,7 +158,12 @@ func validateInitialOffset(offset InitialOffset) error {
 	case InitialOffsetOldest, InitialOffsetNewest:
 		return nil
 	default:
-		return fmt.Errorf("unsupported initial offset %q, expected %q or %q", offset, InitialOffsetOldest, InitialOffsetNewest)
+		return fmt.Errorf(
+			"unsupported initial offset %q, expected %q or %q",
+			offset,
+			InitialOffsetOldest,
+			InitialOffsetNewest,
+		)
 	}
 }
 

@@ -65,8 +65,8 @@ func CreateConsumer[E any](
 		return nil, fmt.Errorf("failed to create consumer group client: %s", err.Error())
 	}
 	if configurator.initialOffsetSet {
-		if err := validateInitialOffset(configurator.initialOffset); err != nil {
-			return nil, fmt.Errorf("failed to create consumer group client: %w", err)
+		if offsetErr := validateInitialOffset(configurator.initialOffset); offsetErr != nil {
+			return nil, fmt.Errorf("failed to create consumer group client: %w", offsetErr)
 		}
 	}
 	clientConfig := configurator.config
@@ -79,6 +79,7 @@ func CreateConsumer[E any](
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	//nolint:gosec // the cancel func is intentionally handed to the Consumer and invoked on Close
 	consumerCtx, cancel := context.WithCancel(ctx)
 	consumer := Consumer[E]{
 		client:      client,
@@ -183,21 +184,27 @@ func (c *Consumer[E]) run(ctx context.Context) {
 		// server-side rebalance happens, the consumer session will need to be
 		// recreated to get the new claims
 		if err := c.client.Consume(ctx, []string{c.topicConfig.Topic}, c.groupHandler); err != nil {
-			if errors.Is(err, sarama.ErrClosedConsumerGroup) {
-				if ctx.Err() == nil {
-					c.recordTerminalError(err)
-				}
-				return
-			}
-			if ctx.Err() != nil {
-				return
-			}
-			aulogging.Logger.Ctx(ctx).Error().WithErr(err).Print("kafka consumer returned with error")
-			if !waitForRetry(ctx, consumeRetryBackoff) {
+			if !c.handleConsumeError(ctx, err) {
 				return
 			}
 		}
 	}
+}
+
+// handleConsumeError reports why Consume exited and decides whether the
+// consume loop should retry. A returned false means run must stop.
+func (c *Consumer[E]) handleConsumeError(ctx context.Context, err error) bool {
+	if errors.Is(err, sarama.ErrClosedConsumerGroup) {
+		if ctx.Err() == nil {
+			c.recordTerminalError(err)
+		}
+		return false
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	aulogging.Logger.Ctx(ctx).Error().WithErr(err).Print("kafka consumer returned with error")
+	return waitForRetry(ctx, consumeRetryBackoff)
 }
 
 func recoveredError(message string, recovered any) error {
@@ -221,11 +228,14 @@ func waitForRetry(ctx context.Context, backoff time.Duration) bool {
 	}
 }
 
+// callbackBackoffFactor doubles the callback retry backoff on every attempt.
+const callbackBackoffFactor = 2
+
 func nextCallbackRetryBackoff(current time.Duration) time.Duration {
 	if current >= callbackRetryMaxBackoff/2 {
 		return callbackRetryMaxBackoff
 	}
-	return current * 2
+	return current * callbackBackoffFactor
 }
 
 type stalledPartitionKey struct {
@@ -374,12 +384,12 @@ func (h *groupHandler[E]) processMessage(
 	}
 }
 
-// Setup is run at the beginning of a new session, before ConsumeClaim
+// Setup is run at the beginning of a new session, before ConsumeClaim.
 func (h *groupHandler[E]) Setup(sarama.ConsumerGroupSession) error {
 	return nil
 }
 
-// Cleanup is run at the end of a session, once all ConsumeClaim goroutines have exited
+// Cleanup is run at the end of a session, once all ConsumeClaim goroutines have exited.
 func (h *groupHandler[E]) Cleanup(sarama.ConsumerGroupSession) error {
 	return nil
 }
@@ -412,30 +422,10 @@ func (h *groupHandler[E]) ConsumeClaim(
 				continue
 			}
 			timestamp := message.Timestamp.UTC()
-			var key *string
-			if message.Key != nil {
-				k := string(message.Key)
-				key = &k
-			}
-			var event *E
-			if message.Value != nil {
-				event = new(E)
-				if err := json.Unmarshal(message.Value, event); err != nil {
-					// The event cannot be decoded into the expected type, so
-					// invoking the callback with a (possibly zero) event would
-					// only pass along garbage. Log and skip the message instead.
-					// The message is still marked as processed so a poison
-					// message does not block or loop on every rebalance.
-					// Do not log the raw key/value: they are attacker-
-					// controlled and may contain secrets, PII, or control
-					// characters (log injection). Topic, partition, offset
-					// and timestamp are enough to correlate.
-					aulogging.Logger.Ctx(session.Context()).Warn().WithErr(err).
-						Printf("skipping event that failed to unmarshal timestamp = %v, topic = %s, partition = %d, offset = %d",
-							timestamp, message.Topic, claim.Partition(), message.Offset)
-					session.MarkMessage(message, "")
-					continue
-				}
+			key := claimMessageKey(message)
+			event, skip := h.decodeClaimEvent(session, claim, message, timestamp)
+			if skip {
+				continue
 			}
 			if !h.processMessage(session, claim, owner, message, key, event, timestamp) {
 				return nil
@@ -447,4 +437,46 @@ func (h *groupHandler[E]) ConsumeClaim(
 			return nil
 		}
 	}
+}
+
+// claimMessageKey copies the sarama message key into a plain string pointer
+// so the decoded identity does not outlive the message buffer.
+func claimMessageKey(message *sarama.ConsumerMessage) *string {
+	if message.Key == nil {
+		return nil
+	}
+	key := string(message.Key)
+	return &key
+}
+
+// decodeClaimEvent unmarshals the consumed value into E. The returned bool is
+// true when the message must be skipped: it was either empty or undecodable,
+// and has already been marked as processed so it cannot block the partition.
+func (h *groupHandler[E]) decodeClaimEvent(
+	session sarama.ConsumerGroupSession,
+	claim sarama.ConsumerGroupClaim,
+	message *sarama.ConsumerMessage,
+	timestamp time.Time,
+) (*E, bool) {
+	if message.Value == nil {
+		return nil, false
+	}
+	event := new(E)
+	if err := json.Unmarshal(message.Value, event); err != nil {
+		// The event cannot be decoded into the expected type, so
+		// invoking the callback with a (possibly zero) event would
+		// only pass along garbage. Log and skip the message instead.
+		// The message is still marked as processed so a poison
+		// message does not block or loop on every rebalance.
+		// Do not log the raw key/value: they are attacker-
+		// controlled and may contain secrets, PII, or control
+		// characters (log injection). Topic, partition, offset
+		// and timestamp are enough to correlate.
+		aulogging.Logger.Ctx(session.Context()).Warn().WithErr(err).
+			Printf("skipping event that failed to unmarshal timestamp = %v, topic = %s, partition = %d, offset = %d",
+				timestamp, message.Topic, claim.Partition(), message.Offset)
+		session.MarkMessage(message, "")
+		return nil, true
+	}
+	return event, false
 }

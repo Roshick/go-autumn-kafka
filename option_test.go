@@ -1,3 +1,4 @@
+//nolint:testpackage // the tests exercise unexported internals of the kafka package
 package kafka
 
 import (
@@ -10,6 +11,7 @@ import (
 )
 
 func TestWithTuning(t *testing.T) {
+	t.Parallel()
 	config := sarama.NewConfig()
 	applyOptions(config, WithTuning(func(c *sarama.Config) {
 		c.Producer.RequiredAcks = sarama.WaitForAll
@@ -25,6 +27,7 @@ func TestWithTuning(t *testing.T) {
 }
 
 func TestWithAzureEventHub(t *testing.T) {
+	t.Parallel()
 	const connectionString = "Endpoint=sb://example.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessSecret=c3VwZXItc2VjcmV0"
 
 	config := applyOptions(sarama.NewConfig(), WithAzureEventHub(connectionString))
@@ -65,6 +68,7 @@ func TestWithAzureEventHub(t *testing.T) {
 }
 
 func TestWithTLSEnablesTLSAndClonesConfig(t *testing.T) {
+	t.Parallel()
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS13}
 	config := applyOptions(sarama.NewConfig(), WithTLS(tlsConfig))
 
@@ -88,6 +92,7 @@ func TestWithTLSEnablesTLSAndClonesConfig(t *testing.T) {
 }
 
 func TestWithTLSDoesNotOverrideEventHubSASLHandshake(t *testing.T) {
+	t.Parallel()
 	const connectionString = "Endpoint=sb://example.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessSecret=c3VwZXItc2VjcmV0"
 	config := applyOptions(sarama.NewConfig(), WithAzureEventHub(connectionString), WithTLS(nil))
 
@@ -109,6 +114,7 @@ func TestWithTLSDoesNotOverrideEventHubSASLHandshake(t *testing.T) {
 }
 
 func TestWithCompression(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		compression Compression
 		expected    sarama.CompressionCodec
@@ -123,6 +129,7 @@ func TestWithCompression(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(string(test.compression), func(t *testing.T) {
+			t.Parallel()
 			config := applyOptions(sarama.NewConfig(), WithCompression(test.compression))
 			if config.Producer.Compression != test.expected {
 				t.Errorf("expected %v, got %v", test.expected, config.Producer.Compression)
@@ -132,10 +139,11 @@ func TestWithCompression(t *testing.T) {
 }
 
 func TestDeliveryCallbacks(t *testing.T) {
+	t.Parallel()
 	successCalled := false
 	errorCalled := false
-	success := func(ctx context.Context, info DeliveryResult) { successCalled = true }
-	failure := func(ctx context.Context, err error) { errorCalled = true }
+	success := func(_ context.Context, _ DeliveryResult) { successCalled = true }
+	failure := func(_ context.Context, _ error) { errorCalled = true }
 
 	configurator := &clientConfigurator{config: sarama.NewConfig()}
 	for _, opt := range []Option{OnDeliverySuccess(success), OnDeliveryError(failure)} {
@@ -161,6 +169,7 @@ func TestDeliveryCallbacks(t *testing.T) {
 }
 
 func TestApplyOptionsSkipsNilAndAppliesInOrder(t *testing.T) {
+	t.Parallel()
 	config := applyOptions(sarama.NewConfig(),
 		nil,
 		WithTuning(func(c *sarama.Config) { c.Producer.Timeout = 111 }),
@@ -174,6 +183,7 @@ func TestApplyOptionsSkipsNilAndAppliesInOrder(t *testing.T) {
 }
 
 func TestWithInitialOffset(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name     string
 		offset   InitialOffset
@@ -185,6 +195,7 @@ func TestWithInitialOffset(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			config := applyOptions(sarama.NewConfig(), WithInitialOffset(test.offset))
 			if config.Consumer.Offsets.Initial != test.expected {
 				t.Errorf("expected Initial offset %d, got %d", test.expected, config.Consumer.Offsets.Initial)
@@ -194,6 +205,7 @@ func TestWithInitialOffset(t *testing.T) {
 }
 
 func TestWithInitialOffsetRejectsInvalidValue(t *testing.T) {
+	t.Parallel()
 	configurator := &clientConfigurator{config: sarama.NewConfig()}
 	WithInitialOffset(InitialOffset("smallest")).apply(configurator)
 
@@ -206,6 +218,7 @@ func TestWithInitialOffsetRejectsInvalidValue(t *testing.T) {
 }
 
 func TestWithTombstones(t *testing.T) {
+	t.Parallel()
 	configurator := &clientConfigurator{config: sarama.NewConfig()}
 	WithTombstones().apply(configurator)
 	if !configurator.deliverTombstones {

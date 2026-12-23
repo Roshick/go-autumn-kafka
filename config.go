@@ -73,7 +73,7 @@ func NewConfig() *Config {
 // into the topic configs.
 func (c *Config) ObtainValuesFromEnv() error {
 	return env.ParseWithOptions(c, env.Options{FuncMap: map[reflect.Type]env.ParserFunc{
-		reflect.TypeOf(map[string]TopicConfig{}): func(v string) (any, error) {
+		reflect.TypeFor[map[string]TopicConfig](): func(v string) (any, error) {
 			return parseTopicConfigs(v)
 		},
 	}})
@@ -130,7 +130,11 @@ func resolvePassword(rawConfig rawTopicConfig) (string, error) {
 	case rawConfig.PasswordEnvVar != nil:
 		password := os.Getenv(*rawConfig.PasswordEnvVar)
 		if password == "" {
-			return "", fmt.Errorf("kafka topic %s password environment variable %s is empty", rawConfig.Topic, *rawConfig.PasswordEnvVar)
+			return "", fmt.Errorf(
+				"kafka topic %s password environment variable %s is empty",
+				rawConfig.Topic,
+				*rawConfig.PasswordEnvVar,
+			)
 		}
 		return password, nil
 	case rawConfig.Password != nil:
@@ -177,6 +181,15 @@ const (
 	// azureEventHubSASLUser is the fixed SASL username Event Hubs
 	// requires; the connection string is passed as the password.
 	azureEventHubSASLUser = "$ConnectionString"
+	// azureEventHubKeepAlive keeps the load balancer from dropping idle
+	// connections by refreshing them well before its idle timeout.
+	azureEventHubKeepAlive = 180 * time.Second
+	// azureEventHubProduceTimeout bounds how long a produce request may
+	// block before the client gives up on it.
+	azureEventHubProduceTimeout = 60 * time.Second
+	// azureEventHubMaxMessageBytes is the largest message Event Hubs
+	// accepts per produce request.
+	azureEventHubMaxMessageBytes = 1000000
 )
 
 // isAzureEventHub reports whether any broker address points at Azure Event
@@ -199,7 +212,9 @@ func buildAzureEventHubConfig(topicConfig TopicConfig) (*sarama.Config, error) {
 	if topicConfig.Username != "" && topicConfig.Username != azureEventHubSASLUser {
 		return nil, fmt.Errorf(
 			"kafka topic %s: azure event hub auto-detected but username %q is set; the username must be omitted or be %q",
-			topicConfig.Topic, topicConfig.Username, azureEventHubSASLUser,
+			topicConfig.Topic,
+			topicConfig.Username,
+			azureEventHubSASLUser,
 		)
 	}
 	clientConfig := sarama.NewConfig()
@@ -213,9 +228,27 @@ func buildAzureEventHubConfig(topicConfig TopicConfig) (*sarama.Config, error) {
 // Event Hubs implements), an aggressive keep-alive to keep the load balancer
 // from dropping idle connections, no compression, a 60s produce timeout and
 // a 1MB max message size.
+func applySASLAuth(clientConfig *sarama.Config, topicConfig TopicConfig) {
+	clientConfig.Net.SASL.User = topicConfig.Username
+	clientConfig.Net.SASL.Password = topicConfig.Password
+	clientConfig.Net.SASL.Enable = true
+	authType := sarama.SASLMechanism(topicConfig.AuthType)
+	if authType == "" {
+		// Default to PLAIN if no mechanism is configured.
+		authType = sarama.SASLTypePlaintext
+	}
+	clientConfig.Net.SASL.Mechanism = authType
+	if authType == sarama.SASLTypeSCRAMSHA256 && clientConfig.Net.SASL.SCRAMClientGeneratorFunc == nil {
+		clientConfig.Net.SASL.SCRAMClientGeneratorFunc = newSha256ScramClient
+	}
+	if authType == sarama.SASLTypeSCRAMSHA512 && clientConfig.Net.SASL.SCRAMClientGeneratorFunc == nil {
+		clientConfig.Net.SASL.SCRAMClientGeneratorFunc = newSha512ScramClient
+	}
+}
+
 func applyAzureEventHubConfig(clientConfig *sarama.Config, connectionString string) {
 	clientConfig.Net.TLS.Enable = true
-	clientConfig.Net.KeepAlive = 180 * time.Second
+	clientConfig.Net.KeepAlive = azureEventHubKeepAlive
 
 	clientConfig.Net.SASL.Enable = true
 	clientConfig.Net.SASL.Mechanism = sarama.SASLTypePlaintext
@@ -228,8 +261,8 @@ func applyAzureEventHubConfig(clientConfig *sarama.Config, connectionString stri
 	clientConfig.ApiVersionsRequest = false
 
 	clientConfig.Producer.Compression = sarama.CompressionNone
-	clientConfig.Producer.Timeout = 60 * time.Second
-	clientConfig.Producer.MaxMessageBytes = 1000000
+	clientConfig.Producer.Timeout = azureEventHubProduceTimeout
+	clientConfig.Producer.MaxMessageBytes = azureEventHubMaxMessageBytes
 }
 
 func buildClientConfig(
@@ -251,21 +284,7 @@ func buildClientConfigurator(topicConfig TopicConfig, opts ...Option) (*clientCo
 			return nil, err
 		}
 	} else if topicConfig.Username != "" || topicConfig.Password != "" {
-		clientConfig.Net.SASL.User = topicConfig.Username
-		clientConfig.Net.SASL.Password = topicConfig.Password
-		clientConfig.Net.SASL.Enable = true
-		authType := sarama.SASLMechanism(topicConfig.AuthType)
-		if authType == "" {
-			// Default to PLAIN if no mechanism is configured.
-			authType = sarama.SASLTypePlaintext
-		}
-		clientConfig.Net.SASL.Mechanism = authType
-		if authType == sarama.SASLTypeSCRAMSHA256 && clientConfig.Net.SASL.SCRAMClientGeneratorFunc == nil {
-			clientConfig.Net.SASL.SCRAMClientGeneratorFunc = newSha256ScramClient
-		}
-		if authType == sarama.SASLTypeSCRAMSHA512 && clientConfig.Net.SASL.SCRAMClientGeneratorFunc == nil {
-			clientConfig.Net.SASL.SCRAMClientGeneratorFunc = newSha512ScramClient
-		}
+		applySASLAuth(clientConfig, topicConfig)
 	}
 
 	configurator := &clientConfigurator{config: clientConfig}
