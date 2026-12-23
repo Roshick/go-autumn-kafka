@@ -117,37 +117,55 @@ func (p *AsyncProducer[V]) drainResults(ctx context.Context) {
 				successes = nil
 				continue
 			}
-			info := DeliveryResult{
-				Topic:     message.Topic,
-				Partition: message.Partition,
-				Offset:    message.Offset,
-			}
-			if message.Key != nil {
-				if encoded, encErr := message.Key.Encode(); encErr == nil {
-					key := string(encoded)
-					info.Key = &key
-				}
-			}
-			if p.deliverySuccess != nil {
-				p.deliverySuccess(context.WithValue(ctx, asyncCallbackContextKey{}, p), info)
-			} else {
-				aulogging.Logger.Ctx(ctx).Debug().
-					Printf("kafka message delivered to topic = %s, partition = %d, offset = %d",
-						info.Topic, info.Partition, info.Offset)
-			}
+			p.notifySuccess(ctx, deliveryResultFrom(message))
 		case producerErr, ok := <-failures:
 			if !ok {
 				failures = nil
 				continue
 			}
-			if p.deliveryError != nil {
-				p.deliveryError(context.WithValue(ctx, asyncCallbackContextKey{}, p), producerErr.Err)
-			} else {
-				aulogging.Logger.Ctx(ctx).Error().WithErr(producerErr.Err).
-					Print("failed to deliver kafka message")
-			}
+			p.notifyFailure(ctx, producerErr.Err)
 		}
 	}
+}
+
+// deliveryResultFrom converts a sarama success confirmation into the
+// DeliveryResult handed to user callbacks.
+func deliveryResultFrom(message *sarama.ProducerMessage) DeliveryResult {
+	info := DeliveryResult{
+		Topic:     message.Topic,
+		Partition: message.Partition,
+		Offset:    message.Offset,
+	}
+	if message.Key != nil {
+		if encoded, encErr := message.Key.Encode(); encErr == nil {
+			key := string(encoded)
+			info.Key = &key
+		}
+	}
+	return info
+}
+
+// notifySuccess invokes the user delivery callback or, when none is
+// registered, logs the delivery at debug level.
+func (p *AsyncProducer[V]) notifySuccess(ctx context.Context, info DeliveryResult) {
+	if p.deliverySuccess != nil {
+		p.deliverySuccess(context.WithValue(ctx, asyncCallbackContextKey{}, p), info)
+		return
+	}
+	aulogging.Logger.Ctx(ctx).Debug().
+		Printf("kafka message delivered to topic = %s, partition = %d, offset = %d",
+			info.Topic, info.Partition, info.Offset)
+}
+
+// notifyFailure invokes the user error callback or, when none is
+// registered, logs the delivery failure at error level.
+func (p *AsyncProducer[V]) notifyFailure(ctx context.Context, err error) {
+	if p.deliveryError != nil {
+		p.deliveryError(context.WithValue(ctx, asyncCallbackContextKey{}, p), err)
+		return
+	}
+	aulogging.Logger.Ctx(ctx).Error().WithErr(err).
+		Print("failed to deliver kafka message")
 }
 
 // Close flushes pending messages (best effort), stops the delivery

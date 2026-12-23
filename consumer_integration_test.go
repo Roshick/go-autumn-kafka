@@ -1,7 +1,9 @@
+//nolint:testpackage // the tests exercise unexported internals of the kafka package
 package kafka
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -13,12 +15,13 @@ import (
 )
 
 func TestConsumerGroupRebalanceReplayAndResume(t *testing.T) {
+	t.Parallel()
 	brokersValue := os.Getenv("KAFKA_BROKERS")
 	if brokersValue == "" {
 		t.Skip("set KAFKA_BROKERS to run the Kafka integration test")
 	}
 	var brokers []string
-	for _, broker := range strings.Split(brokersValue, ",") {
+	for broker := range strings.SplitSeq(brokersValue, ",") {
 		if broker = strings.TrimSpace(broker); broker != "" {
 			brokers = append(brokers, broker)
 		}
@@ -33,7 +36,7 @@ func TestConsumerGroupRebalanceReplayAndResume(t *testing.T) {
 	clientConfig.Version = sarama.V2_8_0_0
 	clientConfig.Net.DialTimeout = time.Second
 	clientConfig.Metadata.Retry.Max = 1
-	waitForKafkaBroker(t, ctx, brokers, clientConfig)
+	waitForKafkaBroker(ctx, t, brokers, clientConfig)
 
 	admin, err := sarama.NewClusterAdmin(brokers, clientConfig)
 	if err != nil {
@@ -41,8 +44,12 @@ func TestConsumerGroupRebalanceReplayAndResume(t *testing.T) {
 	}
 	topic := fmt.Sprintf("consumer-rebalance-%d", time.Now().UnixNano())
 	group := fmt.Sprintf("consumer-rebalance-group-%d", time.Now().UnixNano())
-	if err := admin.CreateTopic(topic, &sarama.TopicDetail{NumPartitions: 1, ReplicationFactor: 1}, false); err != nil {
-		t.Fatalf("create integration topic: %v", err)
+	if createErr := admin.CreateTopic(
+		topic,
+		&sarama.TopicDetail{NumPartitions: 1, ReplicationFactor: 1},
+		false,
+	); createErr != nil {
+		t.Fatalf("create integration topic: %v", createErr)
 	}
 	t.Cleanup(func() { _ = admin.Close() })
 	t.Cleanup(func() { _ = admin.DeleteTopic(topic) })
@@ -63,20 +70,25 @@ func TestConsumerGroupRebalanceReplayAndResume(t *testing.T) {
 
 	firstFailed := make(chan struct{})
 	var firstFailedOnce sync.Once
-	consumerA, err := CreateConsumer[consumerTestPayload](ctx, topicConfig, func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
-		if event.Hello == "first" {
-			firstFailedOnce.Do(func() { close(firstFailed) })
-			return fmt.Errorf("hold first event uncommitted until rebalance")
-		}
-		return nil
-	}, WithTuning(func(config *sarama.Config) { config.Version = sarama.V2_8_0_0 }))
+	consumerA, err := CreateConsumer[consumerTestPayload](
+		ctx,
+		topicConfig,
+		func(_ context.Context, _ *string, event *consumerTestPayload, _ time.Time) error {
+			if event.Hello == "first" {
+				firstFailedOnce.Do(func() { close(firstFailed) })
+				return fmt.Errorf("hold first event uncommitted until rebalance")
+			}
+			return nil
+		},
+		WithTuning(func(config *sarama.Config) { config.Version = sarama.V2_8_0_0 }),
+	)
 	if err != nil {
 		t.Fatalf("create first integration consumer: %v", err)
 	}
 	t.Cleanup(func() { closeIntegrationConsumer(t, consumerA) })
 
-	if err := producer.Produce(ctx, nil, &consumerTestPayload{Hello: "first"}); err != nil {
-		t.Fatalf("produce first integration event: %v", err)
+	if produceErr := producer.Produce(ctx, nil, &consumerTestPayload{Hello: "first"}); produceErr != nil {
+		t.Fatalf("produce first integration event: %v", produceErr)
 	}
 	select {
 	case <-firstFailed:
@@ -85,46 +97,57 @@ func TestConsumerGroupRebalanceReplayAndResume(t *testing.T) {
 	}
 
 	secondMemberEvents := make(chan string, 4)
-	consumerB, err := CreateConsumer[consumerTestPayload](ctx, topicConfig, func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
-		secondMemberEvents <- event.Hello
-		return nil
-	}, WithTuning(func(config *sarama.Config) { config.Version = sarama.V2_8_0_0 }))
+	consumerB, err := CreateConsumer[consumerTestPayload](
+		ctx,
+		topicConfig,
+		func(_ context.Context, _ *string, event *consumerTestPayload, _ time.Time) error {
+			secondMemberEvents <- event.Hello
+			return nil
+		},
+		WithTuning(func(config *sarama.Config) { config.Version = sarama.V2_8_0_0 }),
+	)
 	if err != nil {
 		t.Fatalf("create second integration consumer: %v", err)
 	}
 	t.Cleanup(func() { closeIntegrationConsumer(t, consumerB) })
-	waitForGroupMembers(t, ctx, admin, group, 2)
+	waitForGroupMembers(ctx, t, admin, group, 2)
 	closeIntegrationConsumer(t, consumerA)
-	if event := receiveIntegrationEvent(t, ctx, secondMemberEvents); event != "first" {
+	if event := receiveIntegrationEvent(ctx, t, secondMemberEvents); event != "first" {
 		t.Fatalf("expected the new group member to replay the failed event, got %q", event)
 	}
 
 	closeIntegrationConsumer(t, consumerB)
 
 	restartedEvents := make(chan string, 4)
-	consumerC, err := CreateConsumer[consumerTestPayload](ctx, topicConfig, func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
-		restartedEvents <- event.Hello
-		return nil
-	}, WithTuning(func(config *sarama.Config) { config.Version = sarama.V2_8_0_0 }))
+	consumerC, err := CreateConsumer[consumerTestPayload](
+		ctx,
+		topicConfig,
+		func(_ context.Context, _ *string, event *consumerTestPayload, _ time.Time) error {
+			restartedEvents <- event.Hello
+			return nil
+		},
+		WithTuning(func(config *sarama.Config) { config.Version = sarama.V2_8_0_0 }),
+	)
 	if err != nil {
 		t.Fatalf("create restarted integration consumer: %v", err)
 	}
 	t.Cleanup(func() { closeIntegrationConsumer(t, consumerC) })
-	if err := producer.Produce(ctx, nil, &consumerTestPayload{Hello: "second"}); err != nil {
-		t.Fatalf("produce second integration event: %v", err)
+	if produceErr := producer.Produce(ctx, nil, &consumerTestPayload{Hello: "second"}); produceErr != nil {
+		t.Fatalf("produce second integration event: %v", produceErr)
 	}
-	if event := receiveIntegrationEvent(t, ctx, restartedEvents); event != "second" {
+	if event := receiveIntegrationEvent(ctx, t, restartedEvents); event != "second" {
 		t.Fatalf("expected restart at the committed offset, got replayed event %q", event)
 	}
 }
 
 func TestConsumerCommitsTrailingTombstoneOnCompactedTopic(t *testing.T) {
+	t.Parallel()
 	brokersValue := os.Getenv("KAFKA_BROKERS")
 	if brokersValue == "" {
 		t.Skip("set KAFKA_BROKERS to run the Kafka integration test")
 	}
 	var brokers []string
-	for _, broker := range strings.Split(brokersValue, ",") {
+	for broker := range strings.SplitSeq(brokersValue, ",") {
 		if broker = strings.TrimSpace(broker); broker != "" {
 			brokers = append(brokers, broker)
 		}
@@ -139,7 +162,7 @@ func TestConsumerCommitsTrailingTombstoneOnCompactedTopic(t *testing.T) {
 	clientConfig.Version = sarama.V2_8_0_0
 	clientConfig.Net.DialTimeout = time.Second
 	clientConfig.Metadata.Retry.Max = 1
-	waitForKafkaBroker(t, ctx, brokers, clientConfig)
+	waitForKafkaBroker(ctx, t, brokers, clientConfig)
 
 	admin, err := sarama.NewClusterAdmin(brokers, clientConfig)
 	if err != nil {
@@ -148,12 +171,12 @@ func TestConsumerCommitsTrailingTombstoneOnCompactedTopic(t *testing.T) {
 	topic := fmt.Sprintf("consumer-tombstone-%d", time.Now().UnixNano())
 	group := fmt.Sprintf("consumer-tombstone-group-%d", time.Now().UnixNano())
 	cleanupPolicy := "compact"
-	if err := admin.CreateTopic(topic, &sarama.TopicDetail{
+	if createErr := admin.CreateTopic(topic, &sarama.TopicDetail{
 		NumPartitions:     1,
 		ReplicationFactor: 1,
 		ConfigEntries:     map[string]*string{"cleanup.policy": &cleanupPolicy},
-	}, false); err != nil {
-		t.Fatalf("create compacted integration topic: %v", err)
+	}, false); createErr != nil {
+		t.Fatalf("create compacted integration topic: %v", createErr)
 	}
 	t.Cleanup(func() { _ = admin.Close() })
 	t.Cleanup(func() { _ = admin.DeleteTopic(topic) })
@@ -173,68 +196,110 @@ func TestConsumerCommitsTrailingTombstoneOnCompactedTopic(t *testing.T) {
 	t.Cleanup(func() { producer.Close(context.Background()) })
 
 	received := make(chan string, 1)
-	consumer, err := CreateConsumer[consumerTestPayload](ctx, topicConfig, func(ctx context.Context, key *string, event *consumerTestPayload, timestamp time.Time) error {
-		if event != nil {
-			received <- event.Hello
-		}
-		return nil
-	}, WithTuning(func(config *sarama.Config) { config.Version = sarama.V2_8_0_0 }))
+	consumer, err := CreateConsumer[consumerTestPayload](
+		ctx,
+		topicConfig,
+		func(_ context.Context, _ *string, event *consumerTestPayload, _ time.Time) error {
+			if event != nil {
+				received <- event.Hello
+			}
+			return nil
+		},
+		WithTuning(func(config *sarama.Config) { config.Version = sarama.V2_8_0_0 }),
+	)
 	if err != nil {
 		t.Fatalf("create integration consumer: %v", err)
 	}
 	t.Cleanup(func() { closeIntegrationConsumer(t, consumer) })
 
 	key := "delete-me"
-	if err := producer.Produce(ctx, &key, &consumerTestPayload{Hello: "before-tombstone"}); err != nil {
-		t.Fatalf("produce record before tombstone: %v", err)
+	if produceErr := producer.Produce(ctx, &key, &consumerTestPayload{Hello: "before-tombstone"}); produceErr != nil {
+		t.Fatalf("produce record before tombstone: %v", produceErr)
 	}
-	if err := producer.Produce(ctx, &key, nil); err != nil {
-		t.Fatalf("produce trailing tombstone: %v", err)
+	if produceErr := producer.Produce(ctx, &key, nil); produceErr != nil {
+		t.Fatalf("produce trailing tombstone: %v", produceErr)
 	}
-	if event := receiveIntegrationEvent(t, ctx, received); event != "before-tombstone" {
+	if event := receiveIntegrationEvent(ctx, t, received); event != "before-tombstone" {
 		t.Fatalf("expected the record before the tombstone, got %q", event)
 	}
 
-	waitForCommittedOffset(t, ctx, admin, group, topic, 0, 2)
+	waitForCommittedOffset(ctx, t, admin, group, topic, 0, 2)
 }
 
-func waitForCommittedOffset(t *testing.T, ctx context.Context, admin sarama.ClusterAdmin, group, topic string, partition int32, want int64) {
+func waitForCommittedOffset(
+	ctx context.Context,
+	t *testing.T,
+	admin sarama.ClusterAdmin,
+	group, topic string,
+	partition int32,
+	want int64,
+) {
 	t.Helper()
 	var lastOffset int64 = -1
 	var lastErr error
 	for {
-		response, err := admin.ListConsumerGroupOffsets(group, map[string][]int32{topic: {partition}})
-		if err != nil {
-			lastErr = err
-		} else if response != nil {
-			lastErr = response.Err
-			if partitions := response.Blocks[topic]; partitions != nil {
-				if block := partitions[partition]; block != nil {
-					lastOffset = block.Offset
-					lastErr = block.Err
-					if block.Err == sarama.ErrNoError && block.Offset >= want {
-						return
-					}
-				}
+		if offset, found, err := committedOffsetFor(admin, group, topic, partition); found {
+			lastOffset = offset.offset
+			lastErr = offset.err
+			if offset.offset >= want && errors.Is(offset.err, sarama.ErrNoError) {
+				return
 			}
+		} else if err != nil {
+			lastErr = err
 		}
 		timer := time.NewTimer(250 * time.Millisecond)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			t.Fatalf("consumer group %q committed offset %d for %s-%d, want at least %d (last error: %v)", group, lastOffset, topic, partition, want, lastErr)
+			t.Fatalf(
+				"consumer group %q committed offset %d for %s-%d, want at least %d (last error: %v)",
+				group,
+				lastOffset,
+				topic,
+				partition,
+				want,
+				lastErr,
+			)
 		case <-timer.C:
 		}
 	}
 }
 
-func waitForKafkaBroker(t *testing.T, ctx context.Context, brokers []string, config *sarama.Config) {
+// committedOffsetInfo carries the outcome of inspecting one offset commit.
+type committedOffsetInfo struct {
+	offset int64
+	err    error
+}
+
+// committedOffsetFor inspects a ListConsumerGroupOffsets response and
+// reports the committed offset for the given topic partition. The returned
+// bool is true when the response contained a block for the partition.
+func committedOffsetFor(
+	admin sarama.ClusterAdmin,
+	group, topic string,
+	partition int32,
+) (committedOffsetInfo, bool, error) {
+	response, err := admin.ListConsumerGroupOffsets(group, map[string][]int32{topic: {partition}})
+	if err != nil || response == nil {
+		return committedOffsetInfo{}, false, err
+	}
+	if response.Err != sarama.ErrNoError {
+		return committedOffsetInfo{}, false, response.Err
+	}
+	block := response.Blocks[topic][partition]
+	if block == nil {
+		return committedOffsetInfo{}, false, nil
+	}
+	return committedOffsetInfo{offset: block.Offset, err: block.Err}, true, nil
+}
+
+func waitForKafkaBroker(ctx context.Context, t *testing.T, brokers []string, config *sarama.Config) {
 	t.Helper()
 	for {
 		admin, err := sarama.NewClusterAdmin(brokers, config)
 		if err == nil {
-			if err := admin.Close(); err != nil {
-				t.Fatalf("close Kafka readiness client: %v", err)
+			if closeErr := admin.Close(); closeErr != nil {
+				t.Fatalf("close Kafka readiness client: %v", closeErr)
 			}
 			return
 		}
@@ -247,7 +312,7 @@ func waitForKafkaBroker(t *testing.T, ctx context.Context, brokers []string, con
 	}
 }
 
-func receiveIntegrationEvent(t *testing.T, ctx context.Context, events <-chan string) string {
+func receiveIntegrationEvent(ctx context.Context, t *testing.T, events <-chan string) string {
 	t.Helper()
 	select {
 	case event := <-events:
@@ -258,7 +323,7 @@ func receiveIntegrationEvent(t *testing.T, ctx context.Context, events <-chan st
 	}
 }
 
-func waitForGroupMembers(t *testing.T, ctx context.Context, admin sarama.ClusterAdmin, group string, members int) {
+func waitForGroupMembers(ctx context.Context, t *testing.T, admin sarama.ClusterAdmin, group string, members int) {
 	t.Helper()
 	for {
 		descriptions, err := admin.DescribeConsumerGroups([]string{group})

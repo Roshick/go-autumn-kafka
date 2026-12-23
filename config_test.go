@@ -1,3 +1,4 @@
+//nolint:testpackage // the tests exercise unexported internals of the kafka package
 package kafka
 
 import (
@@ -8,6 +9,7 @@ import (
 )
 
 func TestParseTopicConfigs_NoCredentials(t *testing.T) {
+	t.Parallel()
 	configs, err := parseTopicConfigs(`{
 		"orders": {"topic": "orders", "brokers": ["localhost:9092"]}
 	}`)
@@ -58,6 +60,7 @@ func TestParseTopicConfigs_PasswordFromEnvVar(t *testing.T) {
 // PasswordEnvVar and panic. The inline value is used as the literal
 // secret (v1 semantics; use passwordEnvVar for secrets).
 func TestParseTopicConfigs_InlinePassword_DoesNotPanic(t *testing.T) {
+	t.Parallel()
 	configs, err := parseTopicConfigs(`{
 		"orders": {
 			"topic": "orders",
@@ -96,6 +99,7 @@ func TestParseTopicConfigs_PasswordEnvVarTakesPrecedence(t *testing.T) {
 }
 
 func TestParseTopicConfigs_EmptyPasswordEnvVarErrors(t *testing.T) {
+	t.Parallel()
 	_, err := parseTopicConfigs(`{
 		"orders": {
 			"topic": "orders",
@@ -110,6 +114,7 @@ func TestParseTopicConfigs_EmptyPasswordEnvVarErrors(t *testing.T) {
 }
 
 func TestParseTopicConfigs_EmptyInlinePasswordErrors(t *testing.T) {
+	t.Parallel()
 	_, err := parseTopicConfigs(`{
 		"orders": {
 			"topic": "orders",
@@ -124,6 +129,7 @@ func TestParseTopicConfigs_EmptyInlinePasswordErrors(t *testing.T) {
 }
 
 func TestParseTopicConfigs_InvalidAuthTypeErrors(t *testing.T) {
+	t.Parallel()
 	_, err := parseTopicConfigs(`{
 		"orders": {"topic": "orders", "brokers": ["localhost:9092"], "authType": "KERBEROS"}
 	}`)
@@ -133,6 +139,7 @@ func TestParseTopicConfigs_InvalidAuthTypeErrors(t *testing.T) {
 }
 
 func TestParseTopicConfigs_AuthTypeIsNormalized(t *testing.T) {
+	t.Parallel()
 	configs, err := parseTopicConfigs(`{
 		"orders": {"topic": "orders", "brokers": ["localhost:9092"], "authType": " scram-sha-256 "}
 	}`)
@@ -145,12 +152,14 @@ func TestParseTopicConfigs_AuthTypeIsNormalized(t *testing.T) {
 }
 
 func TestParseTopicConfigs_InvalidJSON(t *testing.T) {
+	t.Parallel()
 	if _, err := parseTopicConfigs(`{oops`); err == nil {
 		t.Fatal("expected error for invalid json, got nil")
 	}
 }
 
 func TestBuildClientConfig_NoCredentials_DisablesSASL(t *testing.T) {
+	t.Parallel()
 	clientConfig, err := buildClientConfig(TopicConfig{
 		Topic:   "orders",
 		Brokers: []string{"localhost:9092"},
@@ -164,6 +173,7 @@ func TestBuildClientConfig_NoCredentials_DisablesSASL(t *testing.T) {
 }
 
 func TestBuildClientConfig_DefaultsToPlain(t *testing.T) {
+	t.Parallel()
 	clientConfig, err := buildClientConfig(TopicConfig{
 		Topic:    "orders",
 		Brokers:  []string{"localhost:9092"},
@@ -185,6 +195,7 @@ func TestBuildClientConfig_DefaultsToPlain(t *testing.T) {
 }
 
 func TestBuildClientConfig_SCRAM_SetsClientGenerator(t *testing.T) {
+	t.Parallel()
 	clientConfig, err := buildClientConfig(TopicConfig{
 		Topic:    "orders",
 		Brokers:  []string{"localhost:9092"},
@@ -204,6 +215,7 @@ func TestBuildClientConfig_SCRAM_SetsClientGenerator(t *testing.T) {
 }
 
 func TestBuildClientConfig_AzureEventHub_AutoDetected(t *testing.T) {
+	t.Parallel()
 	const connectionString = "Endpoint=sb://example.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessSecret=c3VwZXItc2VjcmV0"
 	clientConfig, err := buildClientConfig(TopicConfig{
 		Topic:    "orders",
@@ -246,12 +258,14 @@ func TestBuildClientConfig_AzureEventHub_AutoDetected(t *testing.T) {
 	if clientConfig.Producer.MaxMessageBytes != 1000000 {
 		t.Errorf("unexpected max message bytes %v", clientConfig.Producer.MaxMessageBytes)
 	}
-	if err := clientConfig.Validate(); err != nil {
-		t.Errorf("Event Hubs config is rejected by Sarama: %v", err)
+	if validateErr := clientConfig.Validate(); validateErr != nil {
+		t.Errorf("Event Hubs config is rejected by Sarama: %v", validateErr)
 	}
 }
 
+//nolint:gocognit // the Azure Event Hub configurator assertions cover every option branch in one test
 func TestBuildClientConfigurator_AzureEventHubOptionOnlyCredentials(t *testing.T) {
+	t.Parallel()
 	const connectionString = "Endpoint=sb://example.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessSecret=c3VwZXItc2VjcmV0"
 	topicConfig := TopicConfig{
 		Topic:   "orders",
@@ -259,6 +273,7 @@ func TestBuildClientConfigurator_AzureEventHubOptionOnlyCredentials(t *testing.T
 	}
 
 	t.Run("option supplies connection string", func(t *testing.T) {
+		t.Parallel()
 		configurator, err := buildClientConfigurator(topicConfig, WithAzureEventHub(connectionString))
 		if err != nil {
 			t.Fatalf("expected the option to provide credentials: %v", err)
@@ -270,15 +285,17 @@ func TestBuildClientConfigurator_AzureEventHubOptionOnlyCredentials(t *testing.T
 		if !config.Net.TLS.Enable || config.Net.SASL.Version != sarama.SASLHandshakeV0 || config.ApiVersionsRequest {
 			t.Fatal("expected the Event Hubs TLS and SASL V0 preset to remain enabled")
 		}
-		if config.Producer.Timeout != 60*time.Second || config.Net.KeepAlive != 180*time.Second || config.Producer.MaxMessageBytes != 1000000 {
+		if config.Producer.Timeout != 60*time.Second || config.Net.KeepAlive != 180*time.Second ||
+			config.Producer.MaxMessageBytes != 1000000 {
 			t.Fatal("expected the Event Hubs timeout, keep-alive and message-size settings to remain unchanged")
 		}
-		if err := config.Validate(); err != nil {
-			t.Fatalf("Event Hubs config is rejected by Sarama: %v", err)
+		if validateErr := config.Validate(); validateErr != nil {
+			t.Fatalf("Event Hubs config is rejected by Sarama: %v", validateErr)
 		}
 	})
 
 	t.Run("option order is preserved", func(t *testing.T) {
+		t.Parallel()
 		beforeAzure, err := buildClientConfigurator(topicConfig,
 			WithTuning(func(config *sarama.Config) { config.Producer.Timeout = 15 * time.Second }),
 			WithAzureEventHub(connectionString),
@@ -287,7 +304,10 @@ func TestBuildClientConfigurator_AzureEventHubOptionOnlyCredentials(t *testing.T
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if beforeAzure.config.Producer.Timeout != 60*time.Second {
-			t.Errorf("expected later Event Hubs option to override timeout, got %v", beforeAzure.config.Producer.Timeout)
+			t.Errorf(
+				"expected later Event Hubs option to override timeout, got %v",
+				beforeAzure.config.Producer.Timeout,
+			)
 		}
 
 		afterAzure, err := buildClientConfigurator(topicConfig,
@@ -304,6 +324,7 @@ func TestBuildClientConfigurator_AzureEventHubOptionOnlyCredentials(t *testing.T
 }
 
 func TestBuildClientConfig_AzureEventHub_WrongUsernameErrors(t *testing.T) {
+	t.Parallel()
 	_, err := buildClientConfig(TopicConfig{
 		Topic:    "orders",
 		Brokers:  []string{"my-namespace.servicebus.windows.net:9093"},
@@ -316,6 +337,7 @@ func TestBuildClientConfig_AzureEventHub_WrongUsernameErrors(t *testing.T) {
 }
 
 func TestBuildClientConfig_AzureEventHub_MissingPasswordErrors(t *testing.T) {
+	t.Parallel()
 	_, err := buildClientConfig(TopicConfig{
 		Topic:    "orders",
 		Brokers:  []string{"my-namespace.servicebus.windows.net:9093"},
@@ -327,6 +349,7 @@ func TestBuildClientConfig_AzureEventHub_MissingPasswordErrors(t *testing.T) {
 }
 
 func TestBuildClientConfig_AzureEventHub_NotDetectedForOtherBrokers(t *testing.T) {
+	t.Parallel()
 	clientConfig, err := buildClientConfig(TopicConfig{
 		Topic:   "orders",
 		Brokers: []string{"localhost:9092"},
@@ -368,6 +391,7 @@ func TestConfig_ObtainValuesFromEnv_Roundtrip(t *testing.T) {
 }
 
 func TestConfig_ObtainValuesFromEnv_MissingEnvDefaultsToEmpty(t *testing.T) {
+	t.Parallel()
 	config := NewConfig()
 	if err := config.ObtainValuesFromEnv(); err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -378,6 +402,7 @@ func TestConfig_ObtainValuesFromEnv_MissingEnvDefaultsToEmpty(t *testing.T) {
 }
 
 func TestParseTopicConfigs_InitialOffsetDefaultsToNewest(t *testing.T) {
+	t.Parallel()
 	configs, err := parseTopicConfigs(`{
 		"orders": {"topic": "orders", "brokers": ["localhost:9092"]}
 	}`)
@@ -390,6 +415,7 @@ func TestParseTopicConfigs_InitialOffsetDefaultsToNewest(t *testing.T) {
 }
 
 func TestParseTopicConfigs_InitialOffsetIsNormalized(t *testing.T) {
+	t.Parallel()
 	configs, err := parseTopicConfigs(`{
 		"orders": {"topic": "orders", "brokers": ["localhost:9092"], "initialOffset": " OLDEST "},
 		"events": {"topic": "events", "brokers": ["localhost:9092"], "initialOffset": "Newest"}
@@ -406,6 +432,7 @@ func TestParseTopicConfigs_InitialOffsetIsNormalized(t *testing.T) {
 }
 
 func TestParseTopicConfigs_InvalidInitialOffsetErrors(t *testing.T) {
+	t.Parallel()
 	_, err := parseTopicConfigs(`{
 		"orders": {"topic": "orders", "brokers": ["localhost:9092"], "initialOffset": "smallest"}
 	}`)

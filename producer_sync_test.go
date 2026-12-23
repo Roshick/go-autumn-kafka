@@ -1,3 +1,4 @@
+//nolint:testpackage // the tests exercise unexported internals of the kafka package
 package kafka
 
 import (
@@ -9,10 +10,6 @@ import (
 
 	"github.com/IBM/sarama"
 )
-
-func ptrString(s string) *string {
-	return &s
-}
 
 // fakeSyncProducer is a hand-written sarama.SyncProducer double. It records
 // every message passed to SendMessage and lets tests control the outcome.
@@ -34,7 +31,7 @@ func (f *fakeSyncProducer) SendMessage(msg *sarama.ProducerMessage) (int32, int6
 	return 0, 0, nil
 }
 
-func (f *fakeSyncProducer) SendMessages(msgs []*sarama.ProducerMessage) error {
+func (f *fakeSyncProducer) SendMessages(_ []*sarama.ProducerMessage) error {
 	return nil
 }
 
@@ -48,16 +45,21 @@ func (f *fakeSyncProducer) Close() error {
 
 type contextSyncProducer struct {
 	*fakeSyncProducer
+
 	sendContextFn func(context.Context, *sarama.ProducerMessage) (int32, int64, error)
 }
 
 type blockingContextSyncProducer struct {
 	*fakeSyncProducer
+
 	started chan struct{}
 	release chan struct{}
 }
 
-func (p *blockingContextSyncProducer) SendMessageContext(context.Context, *sarama.ProducerMessage) (int32, int64, error) {
+func (p *blockingContextSyncProducer) SendMessageContext(
+	context.Context,
+	*sarama.ProducerMessage,
+) (int32, int64, error) {
 	close(p.started)
 	<-p.release
 	return 0, 0, nil
@@ -73,7 +75,10 @@ func (i *blockingProducerInterceptor) OnSend(*sarama.ProducerMessage) {
 	<-i.release
 }
 
-func (f *contextSyncProducer) SendMessageContext(ctx context.Context, message *sarama.ProducerMessage) (int32, int64, error) {
+func (f *contextSyncProducer) SendMessageContext(
+	ctx context.Context,
+	message *sarama.ProducerMessage,
+) (int32, int64, error) {
 	if f.sendContextFn != nil {
 		return f.sendContextFn(ctx, message)
 	}
@@ -92,19 +97,26 @@ func (f *fakeSyncProducer) BeginTxn() error  { return nil }
 func (f *fakeSyncProducer) CommitTxn() error { return nil }
 func (f *fakeSyncProducer) AbortTxn() error  { return nil }
 
-func (f *fakeSyncProducer) AddOffsetsToTxn(offsets map[string][]*sarama.PartitionOffsetMetadata, groupId string) error {
+func (f *fakeSyncProducer) AddOffsetsToTxn(_ map[string][]*sarama.PartitionOffsetMetadata, _ string) error {
 	return nil
 }
 
-func (f *fakeSyncProducer) AddOffsetsToTxnWithGroupMetadata(offsets map[string][]*sarama.PartitionOffsetMetadata, groupMetadata *sarama.ConsumerGroupMetadata) error {
+func (f *fakeSyncProducer) AddOffsetsToTxnWithGroupMetadata(
+	_ map[string][]*sarama.PartitionOffsetMetadata,
+	_ *sarama.ConsumerGroupMetadata,
+) error {
 	return nil
 }
 
-func (f *fakeSyncProducer) AddMessageToTxn(msg *sarama.ConsumerMessage, groupId string, metadata *string) error {
+func (f *fakeSyncProducer) AddMessageToTxn(_ *sarama.ConsumerMessage, _ string, _ *string) error {
 	return nil
 }
 
-func (f *fakeSyncProducer) AddMessageToTxnWithGroupMetadata(msg *sarama.ConsumerMessage, groupMetadata *sarama.ConsumerGroupMetadata, metadata *string) error {
+func (f *fakeSyncProducer) AddMessageToTxnWithGroupMetadata(
+	_ *sarama.ConsumerMessage,
+	_ *sarama.ConsumerGroupMetadata,
+	_ *string,
+) error {
 	return nil
 }
 
@@ -118,8 +130,11 @@ type unmarshalablePayload struct {
 	Channel chan int `json:"channel"`
 }
 
+//nolint:gocognit // the builder test covers every producer message option in one flow
 func TestBuildProducerMessage(t *testing.T) {
+	t.Parallel()
 	t.Run("no key and no value", func(t *testing.T) {
+		t.Parallel()
 		message, err := buildProducerMessage[syncTestPayload]("test-topic", nil, nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -136,7 +151,8 @@ func TestBuildProducerMessage(t *testing.T) {
 	})
 
 	t.Run("with key", func(t *testing.T) {
-		message, err := buildProducerMessage[syncTestPayload]("test-topic", ptrString("key-1"), nil)
+		t.Parallel()
+		message, err := buildProducerMessage[syncTestPayload]("test-topic", new("key-1"), nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -153,6 +169,7 @@ func TestBuildProducerMessage(t *testing.T) {
 	})
 
 	t.Run("with value", func(t *testing.T) {
+		t.Parallel()
 		message, err := buildProducerMessage("test-topic", nil, &syncTestPayload{Hello: "world"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -162,8 +179,8 @@ func TestBuildProducerMessage(t *testing.T) {
 			t.Fatalf("unexpected encode error: %v", encErr)
 		}
 		var decoded syncTestPayload
-		if err := json.Unmarshal(encoded, &decoded); err != nil {
-			t.Fatalf("unexpected unmarshal error: %v", err)
+		if unmarshalErr := json.Unmarshal(encoded, &decoded); unmarshalErr != nil {
+			t.Fatalf("unexpected unmarshal error: %v", unmarshalErr)
 		}
 		if decoded.Hello != "world" {
 			t.Errorf("expected hello %q, got %q", "world", decoded.Hello)
@@ -171,6 +188,7 @@ func TestBuildProducerMessage(t *testing.T) {
 	})
 
 	t.Run("marshal error", func(t *testing.T) {
+		t.Parallel()
 		unmarshalable := make(chan int)
 		_, err := buildProducerMessage("test-topic", nil, &unmarshalable)
 		if err == nil {
@@ -180,10 +198,11 @@ func TestBuildProducerMessage(t *testing.T) {
 }
 
 func TestSyncProduceSuccess(t *testing.T) {
+	t.Parallel()
 	client := &fakeSyncProducer{sent: make(chan *sarama.ProducerMessage, 1)}
 	producer := &SyncProducer[syncTestPayload]{client: client, topic: "test-topic"}
 
-	err := producer.Produce(context.Background(), ptrString("key-1"), &syncTestPayload{Hello: "world"})
+	err := producer.Produce(context.Background(), new("key-1"), &syncTestPayload{Hello: "world"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -207,10 +226,11 @@ func TestSyncProduceSuccess(t *testing.T) {
 }
 
 func TestSyncProduceReturnsBrokerError(t *testing.T) {
+	t.Parallel()
 	errBoom := errors.New("broker went away")
 	client := &fakeSyncProducer{
 		sent: make(chan *sarama.ProducerMessage, 1),
-		sendFn: func(msg *sarama.ProducerMessage) (int32, int64, error) {
+		sendFn: func(_ *sarama.ProducerMessage) (int32, int64, error) {
 			return 0, 0, errBoom
 		},
 	}
@@ -223,6 +243,7 @@ func TestSyncProduceReturnsBrokerError(t *testing.T) {
 }
 
 func TestSyncProduceReturnsMarshalError(t *testing.T) {
+	t.Parallel()
 	producer := &SyncProducer[unmarshalablePayload]{client: nil, topic: "test-topic"}
 
 	err := producer.Produce(context.Background(), nil, &unmarshalablePayload{Channel: make(chan int)})
@@ -232,10 +253,11 @@ func TestSyncProduceReturnsMarshalError(t *testing.T) {
 }
 
 func TestSyncProduceReturnsOnCanceledContext(t *testing.T) {
+	t.Parallel()
 	sendStarted := make(chan struct{})
 	client := &contextSyncProducer{
 		fakeSyncProducer: &fakeSyncProducer{sent: make(chan *sarama.ProducerMessage, 1)},
-		sendContextFn: func(ctx context.Context, msg *sarama.ProducerMessage) (int32, int64, error) {
+		sendContextFn: func(ctx context.Context, _ *sarama.ProducerMessage) (int32, int64, error) {
 			close(sendStarted)
 			<-ctx.Done()
 			return 0, 0, ctx.Err()
@@ -260,6 +282,7 @@ func TestSyncProduceReturnsOnCanceledContext(t *testing.T) {
 }
 
 func TestSyncProduceCanceledAfterSaramaSubmissionMayStillDeliver(t *testing.T) {
+	t.Parallel()
 	seedBroker := sarama.NewMockBroker(t, 1)
 	defer seedBroker.Close()
 	leader := sarama.NewMockBroker(t, 2)
@@ -304,9 +327,9 @@ func TestSyncProduceCanceledAfterSaramaSubmissionMayStillDeliver(t *testing.T) {
 	}
 	cancel()
 	select {
-	case err := <-result:
-		if !errors.Is(err, context.Canceled) || !errors.Is(err, ErrDeliveryOutcomeUnknown) {
-			t.Fatalf("expected canceled context with unknown outcome, got %v", err)
+	case resultErr := <-result:
+		if !errors.Is(resultErr, context.Canceled) || !errors.Is(resultErr, ErrDeliveryOutcomeUnknown) {
+			t.Fatalf("expected canceled context with unknown outcome, got %v", resultErr)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("canceled send did not return")
@@ -330,6 +353,7 @@ func TestSyncProduceCanceledAfterSaramaSubmissionMayStillDeliver(t *testing.T) {
 }
 
 func TestSyncProducePreCanceledContextDoesNotSend(t *testing.T) {
+	t.Parallel()
 	client := &fakeSyncProducer{sent: make(chan *sarama.ProducerMessage, 1)}
 	producer := &SyncProducer[syncTestPayload]{client: client, topic: "test-topic"}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -344,6 +368,7 @@ func TestSyncProducePreCanceledContextDoesNotSend(t *testing.T) {
 }
 
 func TestSyncProducerCloseIsBoundedAndIdempotent(t *testing.T) {
+	t.Parallel()
 	closeStarted := make(chan struct{})
 	releaseClose := make(chan struct{})
 	client := &fakeSyncProducer{closeFn: func() error {
@@ -369,12 +394,17 @@ func TestSyncProducerCloseIsBoundedAndIdempotent(t *testing.T) {
 }
 
 func TestSyncProducerCloseLogsError(t *testing.T) {
-	producer := &SyncProducer[syncTestPayload]{client: &fakeSyncProducer{closeErr: errors.New("close failed")}, topic: "test-topic"}
+	t.Parallel()
+	producer := &SyncProducer[syncTestPayload]{
+		client: &fakeSyncProducer{closeErr: errors.New("close failed")},
+		topic:  "test-topic",
+	}
 	// Close only logs the error; it must not panic or return anything.
 	producer.Close(context.Background())
 }
 
 func TestSyncCloseWaitsForActiveSendAndRejectsLateProduce(t *testing.T) {
+	t.Parallel()
 	closeStarted := make(chan struct{})
 	client := &blockingContextSyncProducer{
 		fakeSyncProducer: &fakeSyncProducer{closeFn: func() error {
@@ -406,7 +436,14 @@ func TestSyncCloseWaitsForActiveSendAndRejectsLateProduce(t *testing.T) {
 		t.Fatal("Sarama producer closed before the active send completed")
 	default:
 	}
-	if err := producer.Produce(context.Background(), nil, &syncTestPayload{Hello: "late"}); !errors.Is(err, ErrProducerClosed) {
+	if err := producer.Produce(
+		context.Background(),
+		nil,
+		&syncTestPayload{Hello: "late"},
+	); !errors.Is(
+		err,
+		ErrProducerClosed,
+	) {
 		t.Fatalf("expected late produce to be rejected, got %v", err)
 	}
 

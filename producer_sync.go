@@ -74,7 +74,7 @@ var ErrDeliveryOutcomeUnknown = errors.New("kafka message delivery outcome is un
 var ErrProducerClosed = errors.New("kafka producer is closed")
 
 func CreateSyncProducer[V any](
-	ctx context.Context,
+	_ context.Context,
 	topicConfig TopicConfig,
 	opts ...Option,
 ) (*SyncProducer[V], error) {
