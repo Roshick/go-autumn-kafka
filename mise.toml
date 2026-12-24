@@ -1,0 +1,23 @@
+[tools]
+go = "1.27.5"
+golangci-lint = "2.16.0"
+
+[tasks.fmt]
+description = "Check gofmt formatting (mirrors CI)"
+run = 'out="$(gofmt -l .)"; if [ -n "$out" ]; then echo "$out"; gofmt -d .; exit 1; fi'
+
+[tasks.lint]
+description = "Run golangci-lint (mirrors CI)"
+run = "golangci-lint run --timeout 5m"
+
+[tasks.test]
+description = "Run vet + unit tests (mirrors CI); Kafka integration tests self-skip unless KAFKA_BROKERS is set"
+run = "go vet ./... && go test -count=1 -timeout 120s ./..."
+
+[tasks.test-race]
+description = "Run unit tests with the race detector (mirrors CI)"
+run = "go test -race -count=1 -timeout 120s ./..."
+
+[tasks.integration]
+description = "Run the Kafka integration tests against a local broker"
+run = 'if [ -z "$KAFKA_BROKERS" ]; then echo "KAFKA_BROKERS is not set (e.g. localhost:9092)"; exit 1; fi; go test -count=1 -timeout 120s -run Integration ./...'
