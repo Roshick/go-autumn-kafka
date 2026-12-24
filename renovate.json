@@ -23,10 +23,7 @@
       ],
       "depNameTemplate": "golangci/golangci-lint",
       "datasourceTemplate": "github-tags",
-      "versioningTemplate": "semver",
-      "depName": "golangci/golangci-lint",
-      "datasource": "github-tags",
-      "versioning": "semver"
+      "versioningTemplate": "semver"
     },
     {
       "description": "Update the Kafka service-container image (Renovate does not scan workflow services: images)",
@@ -38,9 +35,7 @@
         "image:\\s*apache/kafka:(?<currentValue>\\d+\\.\\d+\\.\\d+)"
       ],
       "depNameTemplate": "apache/kafka",
-      "datasourceTemplate": "docker",
-      "depName": "apache/kafka",
-      "datasource": "docker"
+      "datasourceTemplate": "docker"
     }
   ]
 }
